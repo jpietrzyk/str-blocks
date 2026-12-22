@@ -1,0 +1,13 @@
+# Index
+
+Lista dokumentów
+
+## Research
+
+Pomysły i rozkminy
+
+- `doc/research/01-basic-idea.md` - podstawa do przygotowania planu działania i utworzenia pierwszego pliku `md` w `plans/`
+
+## Plany
+
+- `doc/plans/01-mvp-block-library.md` - MVP: biblioteka bloków `.strudel.md` z odsłuchem solo (React + Vite + TypeScript + `@strudel/web`)
