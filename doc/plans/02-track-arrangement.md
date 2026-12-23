@@ -105,7 +105,7 @@ Nowe zależności nie są potrzebne — arrangement opieramy na `arrange` i `sta
 - [x] **4. Odsłuch tracka** — `evaluatePattern`/`setPattern` w runtime, `playTrack` w silniku, obsługa błędów bloków i walidacji, integracja ze stanem playera.
 - [x] **5. UI listy tracków** — tryb Bloki/Tracki, lista, tworzenie, wybór, Play/Stop.
 - [x] **6. Edytor tracka** — metadane, edycja sekcji i doboru bloków, walidacja, zapis/rename/delete, dirty-state i potwierdzenia.
-- [ ] **7. Dokończenie** — aktualizacja README (format tracka, składanie, ograniczenia), testy UI, zielone `pnpm test`, `pnpm lint`, `pnpm build`, ręczny smoke test w Chromium.
+- [x] **7. Dokończenie** — aktualizacja README (format tracka, składanie, ograniczenia), testy UI, zielone `pnpm test`, `pnpm lint`, `pnpm build`, ręczny smoke test w Chromium.
 
 ### Wynik spike'u audio
 
