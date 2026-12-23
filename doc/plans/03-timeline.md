@@ -124,7 +124,16 @@ Nowe zależności nie są potrzebne — timeline rysujemy na zwykłych elementac
 - [x] **4. Logika szkicu** — `startText`, operacje dodawania/duplikowania/usuwania klipów, podsumowanie `total`, dirty-state; testy `trackDraft`.
 - [x] **5. Timeline UI** — komponent `Timeline`, linijka, tory i klipy, pola start/długość/stop, komunikaty walidacji, aktualizacja edytora i listy; testy renderowania pozycji, edycji liczbowej, zaznaczania i podsumowania.
 - [x] **6. Przeciąganie i dopracowanie** — drag/resize ze snapowaniem i ograniczeniami, obsługa klawiatury, dopracowanie stylów i responsywności; testy logiki przeliczania pozycji + ręczny smoke.
-- [ ] **7. Dokończenie** — aktualizacja README (format timeline'u, nakładanie, semantyka pętli i fazy, migracja starych tracków), pełne `pnpm test`, `pnpm lint`, `pnpm build` oraz ręczny smoke w Chromium: nakładające się klipy, przerwy, zapis/odczyt, pętla, Stop, przełączanie blok/track i brakujący blok.
+- [x] **7. Dokończenie** — aktualizacja README (format timeline'u, nakładanie, semantyka pętli i fazy, migracja starych tracków), pełne `pnpm test`, `pnpm lint`, `pnpm build` oraz ręczny smoke w Chromium: nakładające się klipy, przerwy, zapis/odczyt, pętla, Stop, przełączanie blok/track i brakujący blok.
+
+### Wynik smoke w Chromium
+
+Smoke wykonany w headless Chrome na buildzie dev z folderem roboczym w OPFS (podmieniony `showDirectoryPicker`) i trackiem: `Bass` start 0/8 cykli, `Lead` start 4/8 cykli (nakładanie), `Cisza` start 16/4 cykle z pustymi blokami (przerwa 12–16 i cisza do końca timeline'u), łącznie 20 cykli przy 120 CPM:
+
+- timeline renderuje klipy na osi czasu i osobnych torach (`Bass` tor 0, `Lead` tor 1, `Cisza` tor 0 od cyklu 16), edycja startu `Lead` na 2 przesuwa klip na `left: 80px` bez zmiany toru, a zapis zapisuje `start: 2` do pliku YAML;
+- track gra jako `Gra: Set 1`, po przekroczeniu granicy pętli (10 s przy 120 CPM) nadal gra jako `Gra: Set 1` bez błędu, a Stop wraca do `Nic nie gra`;
+- przełączenie na Bloki i odtworzenie bloku daje `Gra: Bas`, Stop zatrzymuje dźwięk;
+- brakujący blok i komunikaty walidacji są pokryte testami UI (`App.test.tsx`), a pełny zestaw testów, lint i build przechodzą.
 
 ### Wynik spike'u audio
 
