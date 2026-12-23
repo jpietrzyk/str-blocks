@@ -3,6 +3,7 @@ export interface StrudelInitOptions {
   beforeStart?: () => Promise<unknown> | unknown;
   beforeEval?: (context: { code: string }) => Promise<unknown> | unknown;
   prebake?: () => Promise<unknown>;
+  audioContext?: AudioContext;
   [key: string]: unknown;
 }
 

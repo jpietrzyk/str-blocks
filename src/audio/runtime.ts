@@ -61,8 +61,12 @@ function initRuntime(options: StrudelInitOptions = {}): Promise<unknown> {
     configured = true;
   }
   initAudioOnFirstClick();
-  const { prebake, ...replOptions } = options;
-  repl = webaudioRepl({ ...replOptions, transpiler });
+  const { prebake, audioContext, ...replOptions } = options;
+  // superdough 1.4.0 closes the current context when setAudioContext receives the same
+  // instance, and webaudioRepl does exactly that when no context is passed. A fresh
+  // context avoids the close (fixed upstream after 1.4.0).
+  const context = audioContext ?? new AudioContext();
+  repl = webaudioRepl({ ...replOptions, audioContext: context, transpiler });
   setTime(() => requireRepl().scheduler.now());
   setClockTime(() => requireRepl().scheduler.getTime());
 
