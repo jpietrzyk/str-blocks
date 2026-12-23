@@ -216,6 +216,7 @@ describe('App', () => {
     const saved = workspace.getTrackFile('set-1')!;
     expect(saved).toContain('name: Set 1');
     expect(saved).toContain('cpm: 30');
+    expect(saved).toContain('start: 0');
     expect(saved).toContain('- bas');
     expect(await screen.findByText('Zapisano')).toBeInTheDocument();
 
@@ -224,7 +225,8 @@ describe('App', () => {
       expect(engineMocks.playTrack).toHaveBeenCalledWith({
         cpm: 30,
         blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
-        sections: [{ length: 4, blockIds: ['bas'] }],
+        clips: [{ start: 0, length: 4, blockIds: ['bas'] }],
+        totalLength: 4,
       }),
     );
     expect(await screen.findByText(/Gra:/)).toBeInTheDocument();

@@ -2,6 +2,7 @@ import type { Block } from '../domain/block';
 import type { TrackDraft } from './trackDraft';
 import {
   addSectionDraft,
+  draftTimelineLength,
   duplicateSection,
   moveSection,
   removeSection,
@@ -46,10 +47,7 @@ export function TrackEditor({
   const missingBlocks = [
     ...new Set(draft.sections.flatMap((section) => section.blocks).filter((id) => !blockIds.has(id))),
   ];
-  const totalLength = draft.sections.reduce((sum, section) => {
-    const value = Number(section.lengthText.trim().replace(',', '.'));
-    return sum + (Number.isFinite(value) ? value : 0);
-  }, 0);
+  const totalLength = draftTimelineLength(draft);
 
   return (
     <section className="editor" aria-label="Edytor tracka">

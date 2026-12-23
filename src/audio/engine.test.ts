@@ -6,7 +6,9 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   let capturedOptions: Parameters<StrudelRuntime['initStrudel']>[0];
   const evaluate = vi.fn<StrudelRuntime['evaluate']>(async () => undefined);
   const evaluatePattern = vi.fn<StrudelRuntime['evaluatePattern']>(async (code) => ({ patternFor: code }));
-  const arrangePattern = vi.fn<StrudelRuntime['arrangePattern']>((sections) => ({ arranged: sections }));
+  const timelinePattern = vi.fn<StrudelRuntime['timelinePattern']>((clips, totalLength) => ({
+    timeline: { clips, totalLength },
+  }));
   const playPattern = vi.fn<StrudelRuntime['playPattern']>(async () => undefined);
   const hush = vi.fn<StrudelRuntime['hush']>();
   const initAudioOnFirstClick = vi.fn(async () => undefined);
@@ -19,7 +21,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     initStrudel,
     evaluate,
     evaluatePattern,
-    arrangePattern,
+    timelinePattern,
     playPattern,
     hush,
     ...overrides,
@@ -28,7 +30,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     runtime,
     evaluate,
     evaluatePattern,
-    arrangePattern,
+    timelinePattern,
     playPattern,
     hush,
     initAudioOnFirstClick,
@@ -168,7 +170,7 @@ describe('AudioEngine', () => {
     expect(resolved).toBe(true);
   });
 
-  it('playTrack ustawia tempo, składa sekcje i uruchamia pattern', async () => {
+  it('playTrack ustawia tempo, kompiluje klipy i uruchamia timeline', async () => {
     const fake = createFakeRuntime();
     const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
     const plan = {
@@ -177,10 +179,11 @@ describe('AudioEngine', () => {
         { id: 'drums', name: 'Drums', code: 's("bd")' },
         { id: 'bass', name: 'Bass', code: 'note("c2")' },
       ],
-      sections: [
-        { length: 4, blockIds: ['drums', 'bass'] },
-        { length: 2, blockIds: ['bass'] },
+      clips: [
+        { start: 0, length: 4, blockIds: ['drums', 'bass'] },
+        { start: 3, length: 3, blockIds: ['bass'] },
       ],
+      totalLength: 6,
     };
 
     const result = await engine.playTrack(plan);
@@ -189,15 +192,40 @@ describe('AudioEngine', () => {
     expect(fake.evaluate).toHaveBeenNthCalledWith(1, 'setcps(0.5)', false);
     expect(fake.evaluatePattern).toHaveBeenNthCalledWith(1, 's("bd")');
     expect(fake.evaluatePattern).toHaveBeenNthCalledWith(2, 'note("c2")');
-    const arranged = {
-      arranged: [
-        { length: 4, patterns: [{ patternFor: 's("bd")' }, { patternFor: 'note("c2")' }] },
-        { length: 2, patterns: [{ patternFor: 'note("c2")' }] },
-      ],
-    };
-    expect(fake.arrangePattern).toHaveBeenCalledWith(arranged.arranged);
-    expect(fake.playPattern).toHaveBeenCalledWith(arranged);
+    const runtimeClips = [
+      { start: 0, length: 4, patterns: [{ patternFor: 's("bd")' }, { patternFor: 'note("c2")' }] },
+      { start: 3, length: 3, patterns: [{ patternFor: 'note("c2")' }] },
+    ];
+    expect(fake.timelinePattern).toHaveBeenCalledWith(runtimeClips, 6);
+    expect(fake.playPattern).toHaveBeenCalledWith({ timeline: { clips: runtimeClips, totalLength: 6 } });
     expect(fake.hush.mock.invocationCallOrder[0]).toBeLessThan(fake.evaluate.mock.invocationCallOrder[0]);
+  });
+
+  it('playTrack kompiluje klip bez bloków jako ciszę i nadal gra pozostałe', async () => {
+    const fake = createFakeRuntime();
+    const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+    const result = await engine.playTrack({
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [
+        { start: 0, length: 4, blockIds: ['drums'] },
+        { start: 4, length: 2, blockIds: [] },
+        { start: 6, length: 2, blockIds: ['drums'] },
+      ],
+      totalLength: 8,
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(fake.evaluatePattern).toHaveBeenCalledTimes(1);
+    expect(fake.timelinePattern).toHaveBeenCalledWith(
+      [
+        { start: 0, length: 4, patterns: [{ patternFor: 's("bd")' }] },
+        { start: 4, length: 2, patterns: [] },
+        { start: 6, length: 2, patterns: [{ patternFor: 's("bd")' }] },
+      ],
+      8,
+    );
   });
 
   it('playTrack zwraca błąd z nazwą i id bloku', async () => {
@@ -217,7 +245,8 @@ describe('AudioEngine', () => {
         { id: 'good', name: 'Dobry', code: 's("bd")' },
         { id: 'bad', name: 'Zły', code: 'bad(' },
       ],
-      sections: [{ length: 4, blockIds: ['good', 'bad'] }],
+      clips: [{ start: 0, length: 4, blockIds: ['good', 'bad'] }],
+      totalLength: 4,
     });
 
     expect(result).toEqual({ ok: false, error: 'Blok "Zły" (bad): Unexpected token' });
@@ -231,7 +260,8 @@ describe('AudioEngine', () => {
     const result = await engine.playTrack({
       cpm: 30,
       blocks: [],
-      sections: [{ length: 4, blockIds: [] }],
+      clips: [{ start: 0, length: 4, blockIds: [] }],
+      totalLength: 4,
     });
 
     expect(result).toEqual({ ok: false, error: 'Track nie zawiera żadnych bloków.' });
@@ -252,7 +282,8 @@ describe('AudioEngine', () => {
     const playPromise = engine.playTrack({
       cpm: 30,
       blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
-      sections: [{ length: 4, blockIds: ['drums'] }],
+      clips: [{ start: 0, length: 4, blockIds: ['drums'] }],
+      totalLength: 4,
     });
     await vi.waitFor(() => expect(evaluatePattern).toHaveBeenCalledTimes(1));
     engine.stop();

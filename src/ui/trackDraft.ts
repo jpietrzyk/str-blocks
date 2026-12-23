@@ -3,6 +3,7 @@ import { parseTempoInput } from './draft';
 
 export interface TrackSectionDraft {
   name: string;
+  startText: string;
   lengthText: string;
   blocks: string[];
   extra: Record<string, unknown>;
@@ -24,6 +25,7 @@ export function draftFromTrack(track: Track, originalId: string | null = track.i
     cpmText: String(track.cpm),
     sections: track.sections.map((section) => ({
       name: section.name ?? '',
+      startText: String(section.start),
       lengthText: String(section.length),
       blocks: [...section.blocks],
       extra: { ...section.extra },
@@ -40,6 +42,7 @@ export function buildTrackFromDraft(draft: TrackDraft): Track {
     cpm: parseTempoInput(draft.cpmText) ?? 0,
     sections: draft.sections.map((section) => ({
       name: section.name.trim() || undefined,
+      start: parseTempoInput(section.startText) ?? 0,
       length: parseTempoInput(section.lengthText) ?? 0,
       blocks: [...section.blocks],
       extra: { ...section.extra },
@@ -58,12 +61,27 @@ export function trackDraftSignature(draft: TrackDraft): string {
   });
 }
 
+function sectionStart(section: TrackSectionDraft): number {
+  return parseTempoInput(section.startText) ?? 0;
+}
+
+function sectionLength(section: TrackSectionDraft): number {
+  return parseTempoInput(section.lengthText) ?? 0;
+}
+
+export function draftTimelineLength(draft: Pick<TrackDraft, 'sections'>): number {
+  return draft.sections.reduce(
+    (total, section) => Math.max(total, sectionStart(section) + sectionLength(section)),
+    0,
+  );
+}
+
 export function addSectionDraft(draft: TrackDraft): TrackDraft {
   return {
     ...draft,
     sections: [
       ...draft.sections,
-      { name: '', lengthText: '4', blocks: [], extra: {} },
+      { name: '', startText: String(draftTimelineLength(draft)), lengthText: '4', blocks: [], extra: {} },
     ],
   };
 }
@@ -90,6 +108,7 @@ export function duplicateSection(draft: TrackDraft, index: number): TrackDraft {
   }
   const copy: TrackSectionDraft = {
     ...section,
+    startText: String(sectionStart(section) + sectionLength(section)),
     blocks: [...section.blocks],
     extra: { ...section.extra },
   };

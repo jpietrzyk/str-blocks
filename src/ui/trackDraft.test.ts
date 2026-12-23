@@ -19,8 +19,8 @@ function draft(): TrackDraft {
     originalId: 'set',
     extra: {},
     sections: [
-      { name: 'Intro', lengthText: '4', blocks: ['drums'], extra: {} },
-      { name: 'Drop', lengthText: '8', blocks: ['bass'], extra: {} },
+      { name: 'Intro', startText: '0', lengthText: '4', blocks: ['drums'], extra: {} },
+      { name: 'Drop', startText: '4', lengthText: '8', blocks: ['bass'], extra: {} },
     ],
   };
 }
@@ -29,20 +29,22 @@ describe('trackDraft', () => {
   it('buduje track z draftu i wraca do draftu', () => {
     const track = buildTrackFromDraft({
       ...draft(),
-      sections: [{ name: ' ', lengthText: '4', blocks: ['drums'], extra: {} }],
+      sections: [{ name: ' ', startText: '2', lengthText: '4', blocks: ['drums'], extra: {} }],
     });
     expect(track).toMatchObject({ id: 'set', name: 'Set', cpm: 30 });
-    expect(track.sections[0]).toEqual({ name: undefined, length: 4, blocks: ['drums'], extra: {} });
+    expect(track.sections[0]).toEqual({ name: undefined, start: 2, length: 4, blocks: ['drums'], extra: {} });
     expect(buildTrackFromDraft(draftFromTrack(track))).toEqual(track);
   });
 
   it('dodaje, duplikuje, przesuwa i usuwa sekcje', () => {
     let next = addSectionDraft(draft());
     expect(next.sections).toHaveLength(3);
+    expect(next.sections[2].startText).toBe('12');
     expect(next.sections[2].lengthText).toBe('4');
 
     next = duplicateSection(next, 0);
     expect(next.sections.map((section) => section.name)).toEqual(['Intro', 'Intro', 'Drop', '']);
+    expect(next.sections[1].startText).toBe('4');
     expect(next.sections[1].blocks).not.toBe(next.sections[0].blocks);
 
     next = moveSection(next, 0, 1);

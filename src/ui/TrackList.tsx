@@ -1,4 +1,4 @@
-import type { Track } from '../domain/track';
+import { trackTimelineLength, type Track } from '../domain/track';
 import type { WorkspaceIssue } from '../storage/workspace';
 import type { PlayingState } from './types';
 
@@ -56,7 +56,7 @@ export function TrackList({
           tracks.map((track) => {
             const isPlaying = playing?.kind === 'track' && playing.source === 'track-list' && playing.id === track.id;
             const isSelected = selectedId === track.id;
-            const totalLength = track.sections.reduce((sum, section) => sum + section.length, 0);
+            const totalLength = trackTimelineLength(track);
             return (
               <div key={track.id} className={`block-item ${isSelected ? 'selected' : ''}`} role="listitem">
                 <button

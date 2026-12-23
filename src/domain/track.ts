@@ -4,6 +4,7 @@ import { isValidTempo } from './tempo';
 
 export interface TrackSection {
   name?: string;
+  start: number;
   length: number;
   blocks: string[];
   extra: Record<string, unknown>;
@@ -23,7 +24,8 @@ export interface TrackPlaybackBlock {
   code: string;
 }
 
-export interface TrackPlaybackSection {
+export interface TrackPlaybackClip {
+  start: number;
   length: number;
   blockIds: string[];
 }
@@ -31,7 +33,8 @@ export interface TrackPlaybackSection {
 export interface TrackPlaybackPlan {
   cpm: number;
   blocks: TrackPlaybackBlock[];
-  sections: TrackPlaybackSection[];
+  clips: TrackPlaybackClip[];
+  totalLength: number;
 }
 
 export type TrackPlaybackResult = { ok: true; plan: TrackPlaybackPlan } | { ok: false; errors: string[] };
@@ -47,7 +50,7 @@ export const TRACK_FILE_EXTENSION = '.track.yaml';
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const TRACK_KEYS = new Set(['id', 'name', 'cpm', 'sections']);
-const SECTION_KEYS = new Set(['name', 'length', 'blocks']);
+const SECTION_KEYS = new Set(['name', 'start', 'length', 'blocks']);
 
 export function uniqueTrackId(base: string, existingIds: Iterable<string>): string {
   const taken = new Set(existingIds);
@@ -81,7 +84,7 @@ export function createTrackTemplate(id: string, name: string): Track {
     id: slugify(id || cleanName),
     name: cleanName,
     cpm: 30,
-    sections: [{ name: 'Sekcja 1', length: 4, blocks: [], extra: {} }],
+    sections: [{ name: 'Sekcja 1', start: 0, length: 4, blocks: [], extra: {} }],
     extra: {},
   };
 }
@@ -106,6 +109,9 @@ export function validateTrackForSave(track: Track): string[] {
   let hasBlock = false;
   track.sections.forEach((section, index) => {
     const label = section.name?.trim() || `Sekcja ${index + 1}`;
+    if (!Number.isInteger(section.start) || section.start < 0) {
+      errors.push(`Sekcja "${label}" musi mieć nieujemną liczbę całkowitą startu.`);
+    }
     if (!Number.isInteger(section.length) || section.length < 1) {
       errors.push(`Sekcja "${label}" musi mieć dodatnią liczbę całkowitą cykli.`);
     }
@@ -125,6 +131,17 @@ export function validateTrackForSave(track: Track): string[] {
     errors.push('Track musi zawierać co najmniej jeden blok.');
   }
   return errors;
+}
+
+export function trackTimelineLength(track: Pick<Track, 'sections'>): number {
+  let total = 0;
+  for (const section of track.sections) {
+    const end = section.start + section.length;
+    if (Number.isFinite(end) && end > total) {
+      total = end;
+    }
+  }
+  return total;
 }
 
 export function parseTrack(source: string): Track {
@@ -149,7 +166,13 @@ export function parseTrack(source: string): Track {
   if (!Array.isArray(rawSections) || rawSections.length === 0) {
     throw new TrackParseError('Pole "sections" musi być niepustą listą sekcji.');
   }
-  const sections = rawSections.map((raw, index) => parseSection(raw, index));
+  const sections: TrackSection[] = [];
+  let previousEnd = 0;
+  rawSections.forEach((raw, index) => {
+    const section = parseSection(raw, index, previousEnd);
+    sections.push(section);
+    previousEnd = section.start + section.length;
+  });
 
   const extra: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(data)) {
@@ -171,6 +194,7 @@ export function serializeTrack(track: Track): string {
       if (section.name?.trim()) {
         out.name = section.name.trim();
       }
+      out.start = section.start;
       out.length = section.length;
       out.blocks = [...section.blocks];
       for (const [key, value] of Object.entries(section.extra ?? {})) {
@@ -213,7 +237,7 @@ export function buildTrackPlayback(track: Track, blocks: Iterable<Block>): Track
 
   const playbackBlocks: TrackPlaybackBlock[] = [];
   const added = new Set<string>();
-  const sections: TrackPlaybackSection[] = [];
+  const clips: TrackPlaybackClip[] = [];
   for (const section of track.sections) {
     for (const blockId of section.blocks) {
       if (!added.has(blockId)) {
@@ -222,17 +246,34 @@ export function buildTrackPlayback(track: Track, blocks: Iterable<Block>): Track
         playbackBlocks.push({ id: block.id, name: block.name, code: block.code });
       }
     }
-    sections.push({ length: section.length, blockIds: [...section.blocks] });
+    clips.push({ start: section.start, length: section.length, blockIds: [...section.blocks] });
   }
 
-  return { ok: true, plan: { cpm: track.cpm, blocks: playbackBlocks, sections } };
+  return {
+    ok: true,
+    plan: {
+      cpm: track.cpm,
+      blocks: playbackBlocks,
+      clips,
+      totalLength: trackTimelineLength(track),
+    },
+  };
 }
 
-function parseSection(raw: unknown, index: number): TrackSection {
+function parseSection(raw: unknown, index: number, previousEnd: number): TrackSection {
   if (!isPlainObject(raw)) {
     throw new TrackParseError(`Sekcja ${index + 1} musi być obiektem YAML.`);
   }
   const name = optionalString(raw, 'name');
+  const rawStart = raw.start;
+  let start: number;
+  if (rawStart === undefined || rawStart === null) {
+    start = previousEnd;
+  } else if (typeof rawStart !== 'number' || !Number.isInteger(rawStart) || rawStart < 0) {
+    throw new TrackParseError(`Pole "start" sekcji ${index + 1} musi być nieujemną liczbą całkowitą.`);
+  } else {
+    start = rawStart;
+  }
   const length = raw.length;
   if (typeof length !== 'number' || !Number.isInteger(length) || length < 1) {
     throw new TrackParseError(`Pole "length" sekcji ${index + 1} musi być dodatnią liczbą całkowitą.`);
@@ -264,7 +305,7 @@ function parseSection(raw: unknown, index: number): TrackSection {
       extra[key] = value;
     }
   }
-  return { name, length, blocks, extra };
+  return { name, start, length, blocks, extra };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
