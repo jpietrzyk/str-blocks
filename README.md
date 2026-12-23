@@ -4,23 +4,23 @@ Prosta przeglądarkowa biblioteka bloków kodu Strudel z odsłuchem solo. Bloki 
 
 ## Wymagania
 
-- Node.js 20+ i npm
+- Node.js 20+ i pnpm (10+)
 - Chromium (Chrome, Edge, Opera) — aplikacja korzysta z File System Access API
 
 ## Uruchomienie
 
 ```bash
-npm install
-npm run dev
+pnpm install
+pnpm dev
 ```
 
 Pozostałe skrypty:
 
 ```bash
-npm test        # testy jednostkowe i integracyjne (Vitest)
-npm run lint    # ESLint
-npm run build   # typecheck + build produkcyjny
-npm run preview # podgląd builda
+pnpm test        # testy jednostkowe i integracyjne (Vitest)
+pnpm lint        # ESLint
+pnpm build       # typecheck + build produkcyjny
+pnpm preview     # podgląd builda
 ```
 
 Po otwarciu aplikacji wybierz folder roboczy. Aplikacja czyta i zapisuje bloki w `blocks/<id>.strudel.md`, a katalog `blocks/` tworzy przy pierwszym zapisie.

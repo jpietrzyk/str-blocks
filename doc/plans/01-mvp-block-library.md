@@ -97,7 +97,7 @@ src/
 
 - Można wskazać folder, zobaczyć istniejące bloki, stworzyć nowy `.strudel.md`, edytować, zapisać i usunąć blok.
 - Odsłuch solo działa i czysto przełącza się między blokami; błędy w kodzie są widoczne, a appka się nie wywala.
-- Parser, serializer i logika workspace są pokryte testami; `npm run build` przechodzi.
+- Parser, serializer i logika workspace są pokryte testami; `pnpm build` przechodzi.
 
 ## Ryzyka i otwarte kwestie
 
