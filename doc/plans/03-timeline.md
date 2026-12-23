@@ -118,7 +118,7 @@ Nowe zależności nie są potrzebne — timeline rysujemy na zwykłych elementac
 
 ## Etapy
 
-- [ ] **1. Spike audio** — sprawdzić `seqPLoop` i wariant własnego `stack` w headless Chromium/Node: powtarzanie vs rozciąganie wzorca, faza od startu klipu, nakładanie, przerwy, brak wybrzmiewania po stopie, zawijanie pętli, mutacja wejścia i długość liczba z ostatniego stopu. Wybrać implementację i zapisać wynik tutaj.
+- [x] **1. Spike audio** — sprawdzić `seqPLoop` i wariant własnego `stack` w headless Chromium/Node: powtarzanie vs rozciąganie wzorca, faza od startu klipu, nakładanie, przerwy, brak wybrzmiewania po stopie, zawijanie pętli, mutacja wejścia i długość liczba z ostatniego stopu. Wybrać implementację i zapisać wynik tutaj.
 - [ ] **2. Format i model timeline'u** — rozszerzyć `TrackSection` o `start`, parser (domyślny start dla starych plików), serializer z jawnym `start`, walidację, `total` oraz plan odtwarzania z klipami; testy starego formatu, nakładania, przerw, kolejności, błędnych wartości i round-tripu.
 - [ ] **3. Kompilacja i odsłuch** — `timelinePattern` w runtime, `PatternClip` w typach, `playTrack` na klipach; testy silnika z atrapą runtime i realnym `Pattern` (nakładanie, długość klipu, pętla, błąd bloku, Stop w trakcie kompilacji).
 - [ ] **4. Logika szkicu** — `startText`, operacje dodawania/duplikowania/usuwania klipów, podsumowanie `total`, dirty-state; testy `trackDraft`.
@@ -128,7 +128,39 @@ Nowe zależności nie są potrzebne — timeline rysujemy na zwykłych elementac
 
 ### Wynik spike'u audio
 
-Do uzupełnienia po etapie 1.
+Spike wykonany w Node 22 z `@strudel/core` 1.3.0 na prawdziwych `Pattern` i `queryArc` (mini-notation przez `miniAllStrings`).
+
+Ustalenia dotyczące `seqPLoop`:
+
+- **Faza nie restartuje się na starcie klipu.** `seqPLoop` używa `innerJoin`, który zachowuje globalną fazę wzorca. Przykłady: klip `[1, 5)` z dwucyklowym wzorcem `bd sd` zaczął się od `sd` zamiast `bd`; klip `[2, 6)` z czterocyklowym `bd sd hh cp` zaczął się od `hh` zamiast `bd`. To łamie wymaganą semantykę fazy od `start`.
+- **Długość pętli pochodzi z `stop` ostatniego elementu.** Dla `[[1,4,hh],[0,2,bd]]` pętla miała długość 2, a `hh` wypadło jako `silence`; kolejność wejścia ma znaczenie i wymaga normalizacji.
+- **Mutuje dwuelementowe części.** `seqPLoop([0,2,pat], ...)` z tablicą dwuelementową dokłada `start` przez `unshift`, zmieniając wejściową tablicę.
+- **Zero-długościowy klip wywala kompilację.** `[0, 0, silence]` powoduje `Division by Zero` w `compress`, więc takie klipy trzeba odfiltrować przed kompilacją (walidacja i tak ich nie dopuszcza).
+- **Powtarzanie wzorca działa naturalnie** wewnątrz okna (`[0,2]` z `s("bd sd")` daje 4 hapki w cyklach 0..2), a nakładanie przez `stack` sumuje hapki poprawnie. Problemem jest wyłącznie faza przy niezerowym starcie.
+
+Wybrany wariant: **własna kompozycja z `restartJoin` zamiast `seqPLoop`**:
+
+```ts
+const total = Math.max(...clips.map((clip) => clip.stop));
+const timeline = stack(
+  ...clips.map((clip) =>
+    pure(clip.pattern).compress(Fraction(clip.start).div(total), Fraction(clip.stop).div(total)),
+  ),
+)
+  .slow(total)
+  .restartJoin();
+```
+
+Weryfikacja tego wariantu w spike'u:
+
+- klip `[1,5)` z `bd sd` (okres 2) gra od `bd`: `bd@1, sd@2, bd@3, sd@4`, a w kolejnej pętli znów od `bd`;
+- klip `[2,6)` z 4-cyklowym `bd sd hh cp` gra `bd, sd, hh, cp` od cyklu 2, czyli fazę 0 niezależnie od `start` i długości pętli (sprawdzone też dla pętli o długości 5);
+- nakładające się klipy `[0,3)` i `[2,5)` dają wspólne hapki w cyklu 2, a przerwy są ciszą;
+- długie zdarzenie (`s("bd").slow(4)`) jest przycinane do okna klipu (`[1,3)` daje hap `1..3`, brak wybrzmiewania po `stop` i brak przecieku do następnej pętli);
+- wejściowe klipy nie są mutowane, a `total` jest jawnie liczony jako maksimum `stop`;
+- `restartJoin` używa absolutnego początku zewnętrznego hapka, więc każda kolejna pętla też startuje z fazą 0 klipu.
+
+Konsekwencja dla etapu 3: `timelinePattern` nie wywołuje `seqPLoop`; potrzebne będą eksporty `pure` i `Fraction` oraz metoda `restartJoin` w typach `@strudel/core` (`src/types/strudel.d.ts`). Klipy z `start === stop` oraz wszystkie puste klipy będą normalizowane/odfiltrowywane przed kompozycją.
 
 ## Kryteria ukończenia
 
