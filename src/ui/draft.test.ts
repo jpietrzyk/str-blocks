@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createBlockTemplate } from '../domain/block';
-import { buildDraftBlock, draftFromBlock, draftSignature, parseBpmInput, parseTagInput } from './draft';
+import { buildDraftBlock, draftFromBlock, draftSignature, parseBpmInput, parseCpmInput, parseTagInput, resetBpmOverride, updateBpmText, updateCpmText } from './draft';
 import { collectTags, filterBlocks, sortBlocks } from './listFilters';
 
 describe('draft helpers', () => {
@@ -8,14 +8,51 @@ describe('draft helpers', () => {
     const block = {
       ...createBlockTemplate('beat', 'Beat'),
       tags: ['acid', 'loop'],
+      cpm: 33,
       bpmHint: 132,
       notes: 'notatka',
     };
     const draft = draftFromBlock(block);
 
     expect(draft.tagsText).toBe('acid, loop');
+    expect(draft.cpmText).toBe('33');
     expect(draft.bpmText).toBe('132');
+    expect(draft.bpmOverridden).toBe(true);
     expect(buildDraftBlock(draft)).toEqual(block);
+  });
+
+  it('wylicza BPM z CPM i pozwala nadpisać wartość z konwersji', () => {
+    const block = { ...createBlockTemplate('beat', 'Beat'), cpm: 32 };
+    const draft = draftFromBlock(block);
+
+    expect(draft.bpmText).toBe('128');
+    expect(draft.bpmOverridden).toBe(false);
+    expect(buildDraftBlock(draft)).toEqual(block);
+
+    const changedCpm = updateCpmText(draft, '36');
+    expect(changedCpm.bpmText).toBe('144');
+
+    const overridden = updateBpmText(changedCpm, '130');
+    expect(overridden.bpmOverridden).toBe(true);
+    expect(buildDraftBlock(overridden)).toMatchObject({ cpm: 36, bpmHint: 130 });
+
+    const cpmAfterOverride = updateCpmText(overridden, '40');
+    expect(cpmAfterOverride.bpmText).toBe('130');
+
+    const reset = resetBpmOverride(cpmAfterOverride);
+    expect(reset.bpmOverridden).toBe(false);
+    expect(reset.bpmText).toBe('160');
+    expect(buildDraftBlock(reset).bpmHint).toBeUndefined();
+  });
+
+  it('przyjmuje dawny BPM jako CPM w szkicu', () => {
+    const block = { ...createBlockTemplate('beat', 'Beat'), bpmHint: 132 };
+    const draft = draftFromBlock(block);
+
+    expect(draft.cpmText).toBe('33');
+    expect(draft.bpmText).toBe('132');
+    expect(draft.bpmOverridden).toBe(true);
+    expect(buildDraftBlock(draft)).toMatchObject({ cpm: 33, bpmHint: 132 });
   });
 
   it('parsuje tagi z przecinków i deduplikuje', () => {
@@ -23,11 +60,12 @@ describe('draft helpers', () => {
     expect(parseTagInput('   ')).toEqual([]);
   });
 
-  it('parsuje BPM, także z przecinkiem', () => {
+  it('parsuje BPM i CPM, także z przecinkiem', () => {
     expect(parseBpmInput('132')).toBe(132);
     expect(parseBpmInput('132,5')).toBe(132.5);
     expect(parseBpmInput('')).toBeUndefined();
     expect(parseBpmInput('abc')).toBeNaN();
+    expect(parseCpmInput('33,5')).toBe(33.5);
   });
 
   it('zmiana pól wpływa na sygnaturę szkicu', () => {

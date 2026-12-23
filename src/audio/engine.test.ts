@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AudioEngine, bpmToCps, type StrudelRuntime } from './engine';
+import { cpmToCps } from '../domain/tempo';
+import { AudioEngine, type StrudelRuntime } from './engine';
 
 function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   let capturedOptions: Parameters<StrudelRuntime['initStrudel']>[0];
@@ -27,11 +28,11 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   };
 }
 
-describe('bpmToCps', () => {
-  it('przelicza BPM w 4/4 na cykle na sekundę', () => {
-    expect(bpmToCps(120)).toBe(0.5);
-    expect(bpmToCps(240)).toBe(1);
-    expect(bpmToCps(132)).toBe(0.55);
+describe('cpmToCps', () => {
+  it('przelicza cykle na minutę na cykle na sekundę', () => {
+    expect(cpmToCps(30)).toBe(0.5);
+    expect(cpmToCps(60)).toBe(1);
+    expect(cpmToCps(33)).toBe(0.55);
   });
 });
 
@@ -47,18 +48,18 @@ describe('AudioEngine', () => {
     expect(fake.initAudioOnFirstClick).toHaveBeenCalledTimes(1);
   });
 
-  it('play ewaluuje kod z setcps wyliczonym z BPM', async () => {
+  it('play ewaluuje kod z setcps wyliczonym z CPM', async () => {
     const fake = createFakeRuntime();
     const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
 
-    const result = await engine.play('note("c3")', { bpm: 120 });
+    const result = await engine.play('note("c3")', { cpm: 30 });
 
     expect(result).toEqual({ ok: true });
     expect(fake.evaluate).toHaveBeenNthCalledWith(1, 'setcps(0.5)', false);
     expect(fake.evaluate).toHaveBeenNthCalledWith(2, 'note("c3")', true);
   });
 
-  it('play bez BPM nie dodaje setcps', async () => {
+  it('play bez CPM nie dodaje setcps', async () => {
     const fake = createFakeRuntime();
     const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
 

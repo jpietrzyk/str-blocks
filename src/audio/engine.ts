@@ -1,3 +1,4 @@
+import { cpmToCps } from '../domain/tempo';
 import { errorMessage } from '../utils/errors';
 import type { PlayOptions, PlayResult, StrudelRuntime } from './types';
 
@@ -5,10 +6,6 @@ export type { PlayOptions, PlayResult, StrudelRuntime } from './types';
 
 export interface AudioEngineDeps {
   loadStrudel?: () => Promise<StrudelRuntime>;
-}
-
-export function bpmToCps(bpm: number): number {
-  return Math.round((bpm / 240) * 1e6) / 1e6;
 }
 
 export class AudioEngine {
@@ -58,8 +55,8 @@ export class AudioEngine {
     this.lastEvalError = null;
     this.hush();
     try {
-      if (options.bpm !== undefined) {
-        await strudel.evaluate(`setcps(${bpmToCps(options.bpm)})`, false);
+      if (options.cpm !== undefined) {
+        await strudel.evaluate(`setcps(${cpmToCps(options.cpm)})`, false);
         if (token !== this.playToken) {
           return { ok: true };
         }

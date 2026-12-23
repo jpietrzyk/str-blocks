@@ -33,6 +33,7 @@ id: bass-acid-01
 name: Acid 303 Saw
 role: bass
 tags: [acid, loop]
+cpm: 33
 bpm_hint: 132
 ---
 
@@ -46,8 +47,10 @@ note("f1 f1 <g#1 ab1> f1")
 ````
 
 - `id` — unikalny identyfikator równy nazwie pliku (litery, cyfry, `-`, `_`); zmiana `id` zmienia nazwę pliku.
-- `name` — wymagane; `role`, `tags`, `bpm_hint` — opcjonalne. Nieznane pola frontmattera są zachowywane.
-- Kod bloku to wyrażenie zwracające `Pattern` — bez `.play()` i bez `setcps()`. Aplikacja przy odsłuchu sama zatrzymuje poprzedni pattern, ustawia tempo z `bpm_hint` i ewaluuje kod.
+- `name` — wymagane; `role`, `tags`, `cpm`, `bpm_hint` — opcjonalne. Nieznane pola frontmattera są zachowywane.
+- `cpm` — cykle na minutę; źródło prawdy tempa odtwarzania (`cps = cpm / 60`). Gdy brak `cpm`, aplikacja liczy tempo z `bpm_hint` (`cpm = bpm_hint / 4`) dla zgodności ze starszymi blokami.
+- `bpm_hint` — opisowy BPM bloku. W edytorze domyślnie wyliczany z `cpm` (`bpm = cpm * 4`), ale można go nadpisać dowolną wartością; nadpisanie nie zmienia tempa odtwarzania, dopóki ustawione jest `cpm`.
+- Kod bloku to wyrażenie zwracające `Pattern` — bez `.play()` i bez `setcps()`. Aplikacja przy odsłuchu sama zatrzymuje poprzedni pattern, ustawia tempo z `cpm` i ewaluuje kod.
 - Błędne pliki nie blokują biblioteki — są pokazywane jako problemy na liście.
 
 ## Stack

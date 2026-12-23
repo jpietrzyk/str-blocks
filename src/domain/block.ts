@@ -1,10 +1,12 @@
 import { dump, load } from 'js-yaml';
+import { bpmToCpm, isValidTempo } from './tempo';
 
 export interface Block {
   id: string;
   name: string;
   role?: string;
   tags: string[];
+  cpm?: number;
   bpmHint?: number;
   notes?: string;
   code: string;
@@ -21,7 +23,7 @@ export class BlockParseError extends Error {
 export const BLOCK_FILE_EXTENSION = '.strudel.md';
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
-const FRONTMATTER_KEYS = new Set(['id', 'name', 'role', 'tags', 'bpm_hint']);
+const FRONTMATTER_KEYS = new Set(['id', 'name', 'role', 'tags', 'cpm', 'bpm_hint']);
 const FRONTMATTER_PATTERN = /^---\n([\s\S]*?)^---[ \t]*(?:\n|$)/m;
 const CODE_FENCE_PATTERN = /^```([^\n`]*)\n([\s\S]*?)^```[ \t]*$/m;
 
@@ -99,10 +101,23 @@ export function validateBlockForSave(block: Block): string[] {
   if (block.tags.some((tag) => !tag.trim())) {
     errors.push('Tagi nie mogą być puste.');
   }
-  if (block.bpmHint !== undefined && (!Number.isFinite(block.bpmHint) || block.bpmHint <= 0)) {
+  if (block.cpm !== undefined && !isValidTempo(block.cpm)) {
+    errors.push('CPM musi być dodatnią liczbą.');
+  }
+  if (block.bpmHint !== undefined && !isValidTempo(block.bpmHint)) {
     errors.push('BPM musi być dodatnią liczbą.');
   }
   return errors;
+}
+
+export function resolveBlockCpm(block: Block): number | undefined {
+  if (isValidTempo(block.cpm)) {
+    return block.cpm;
+  }
+  if (isValidTempo(block.bpmHint)) {
+    return bpmToCpm(block.bpmHint);
+  }
+  return undefined;
 }
 
 export function parseBlock(source: string): Block {
@@ -129,6 +144,7 @@ export function parseBlock(source: string): Block {
   const name = requireString(data, 'name');
   const role = optionalString(data, 'role');
   const tags = parseTags(data.tags);
+  const cpm = parseCpm(data.cpm);
   const bpmHint = parseBpmHint(data.bpm_hint);
 
   const extra: Record<string, unknown> = {};
@@ -154,6 +170,7 @@ export function parseBlock(source: string): Block {
     name,
     role,
     tags,
+    cpm,
     bpmHint,
     notes: notes || undefined,
     code,
@@ -170,6 +187,9 @@ export function serializeBlock(block: Block): string {
     frontmatter.role = block.role.trim();
   }
   frontmatter.tags = block.tags;
+  if (block.cpm !== undefined) {
+    frontmatter.cpm = block.cpm;
+  }
   if (block.bpmHint !== undefined) {
     frontmatter.bpm_hint = block.bpmHint;
   }
@@ -233,11 +253,21 @@ function parseTags(value: unknown): string[] {
   return [...new Set(tags)];
 }
 
+function parseCpm(value: unknown): number | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !isValidTempo(value)) {
+    throw new BlockParseError('Pole "cpm" musi być dodatnią liczbą.');
+  }
+  return value;
+}
+
 function parseBpmHint(value: unknown): number | undefined {
   if (value === undefined || value === null) {
     return undefined;
   }
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+  if (typeof value !== 'number' || !isValidTempo(value)) {
     throw new BlockParseError('Pole "bpm_hint" musi być dodatnią liczbą.');
   }
   return value;

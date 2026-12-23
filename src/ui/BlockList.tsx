@@ -89,6 +89,7 @@ export function BlockList({
                   <span className="block-meta">
                     <code>{block.id}</code>
                     {block.role && <span> · {block.role}</span>}
+                    {block.cpm !== undefined && <span> · {block.cpm} CPM</span>}
                     {block.bpmHint !== undefined && <span> · {block.bpmHint} BPM</span>}
                   </span>
                   {block.tags.length > 0 && (

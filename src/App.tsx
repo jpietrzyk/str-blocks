@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AudioEngine } from './audio/engine';
 import {
   createBlockTemplate,
+  resolveBlockCpm,
   uniqueBlockId,
   validateBlockForSave,
   type Block,
@@ -347,11 +348,8 @@ export default function App() {
     const requestId = ++playRequestRef.current;
     setPlayError(null);
     setPlayBusy(true);
-    const bpm =
-      block.bpmHint !== undefined && Number.isFinite(block.bpmHint) && block.bpmHint > 0
-        ? block.bpmHint
-        : undefined;
-    const result = await audioEngine.play(block.code, { bpm });
+    const cpm = resolveBlockCpm(block);
+    const result = await audioEngine.play(block.code, { cpm });
     if (requestId !== playRequestRef.current) {
       return;
     }
