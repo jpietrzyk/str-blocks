@@ -24,7 +24,7 @@ Stack technologiczny dobierzemy na początkowym etapie - wtedy uzupełnimy.
 
 ## Skrypty
 
-- `npm run dev` — serwer developerski
-- `npm test` — testy
-- `npm run lint` — lint
-- `npm run build` — typecheck i build produkcyjny
+- `pnpm dev` — serwer developerski
+- `pnpm test` — testy
+- `pnpm lint` — lint
+- `pnpm build` — typecheck i build produkcyjny
