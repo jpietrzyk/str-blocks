@@ -5,6 +5,7 @@ import {
   createBlockTemplate,
   parseBlock,
   parseBlockIdFromFileName,
+  resolveBlockCpm,
   serializeBlock,
   slugify,
   uniqueBlockId,
@@ -18,6 +19,7 @@ role: bass
 tags:
   - acid
   - loop
+cpm: 33
 bpm_hint: 132
 created: 2026-12-22
 ---
@@ -39,6 +41,7 @@ describe('parseBlock', () => {
     expect(block.name).toBe('Acid 303 Saw');
     expect(block.role).toBe('bass');
     expect(block.tags).toEqual(['acid', 'loop']);
+    expect(block.cpm).toBe(33);
     expect(block.bpmHint).toBe(132);
     expect(block.notes).toBe('Notatka o brzmieniu.');
     expect(block.code).toBe('note("f1 f1 <g#1 ab1> f1")\n  .s("sawtooth")\n  .lpf(800)');
@@ -59,6 +62,7 @@ describe('parseBlock', () => {
 
     expect(block.tags).toEqual([]);
     expect(block.role).toBeUndefined();
+    expect(block.cpm).toBeUndefined();
     expect(block.bpmHint).toBeUndefined();
     expect(block.notes).toBeUndefined();
     expect(block.code).toBe('s("bd sd")');
@@ -93,6 +97,7 @@ describe('parseBlock', () => {
   it('odrzuca źle typy pól', () => {
     expect(() => parseBlock('---\nid: test\nname: Test\ntags: acid\n---\n```js\nnote("c3")\n```\n')).toThrow(/tags/);
     expect(() => parseBlock('---\nid: test\nname: Test\nbpm_hint: -1\n---\n```js\nnote("c3")\n```\n')).toThrow(/bpm_hint/);
+    expect(() => parseBlock('---\nid: test\nname: Test\ncpm: 0\n---\n```js\nnote("c3")\n```\n')).toThrow(/cpm/);
     expect(() => parseBlock('---\nid: test\nname: Test\nrole: 3\n---\n```js\nnote("c3")\n```\n')).toThrow(/role/);
   });
 
@@ -107,6 +112,7 @@ describe('serializeBlock', () => {
     const block = parseBlock(SAMPLE_SOURCE);
     const serialized = serializeBlock(block);
     expect(serialized).toContain('created:');
+    expect(serialized).toContain('cpm: 33');
     expect(parseBlock(serialized).extra).toEqual({ created: '2026-12-22' });
   });
 
@@ -155,7 +161,15 @@ describe('slugify i identyfikatory', () => {
     expect(validateBlockForSave({ ...block, id: 'zły id' })).toHaveLength(1);
     expect(validateBlockForSave({ ...block, name: ' ' })).toHaveLength(1);
     expect(validateBlockForSave({ ...block, code: ' ' })).toHaveLength(1);
+    expect(validateBlockForSave({ ...block, cpm: 0 })).toHaveLength(1);
     expect(validateBlockForSave({ ...block, bpmHint: 0 })).toHaveLength(1);
     expect(validateBlockForSave({ ...block, tags: ['ok', ' '] })).toHaveLength(1);
+  });
+
+  it('wybiera CPM jako źródło prawdy tempa, a BPM tylko jako fallback', () => {
+    const block = createBlockTemplate('test', 'Test');
+    expect(resolveBlockCpm(block)).toBeUndefined();
+    expect(resolveBlockCpm({ ...block, bpmHint: 132 })).toBe(33);
+    expect(resolveBlockCpm({ ...block, cpm: 40, bpmHint: 132 })).toBe(40);
   });
 });

@@ -17,5 +17,5 @@ export interface StrudelRuntime {
 export type PlayResult = { ok: true } | { ok: false; error: string };
 
 export interface PlayOptions {
-  bpm?: number;
+  cpm?: number;
 }

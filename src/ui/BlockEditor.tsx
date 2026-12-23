@@ -1,5 +1,12 @@
+import { isValidTempo } from '../domain/tempo';
 import { CodeEditor } from './CodeEditor';
-import type { BlockDraft } from './draft';
+import {
+  parseCpmInput,
+  resetBpmOverride,
+  updateBpmText,
+  updateCpmText,
+  type BlockDraft,
+} from './draft';
 
 interface BlockEditorProps {
   draft: BlockDraft;
@@ -33,6 +40,7 @@ export function BlockEditor({
   onStop,
 }: BlockEditorProps) {
   const block = draft.block;
+  const cpmValue = parseCpmInput(draft.cpmText);
   const updateBlock = (patch: Partial<BlockDraft['block']>) => {
     onChange({ ...draft, block: { ...block, ...patch } });
   };
@@ -113,16 +121,44 @@ export function BlockEditor({
             onChange={(event) => updateBlock({ role: event.target.value || undefined })}
           />
         </label>
-        <label className="field">
-          <span>BPM</span>
+        <div className="field">
+          <label htmlFor="block-cpm">CPM</label>
           <input
+            id="block-cpm"
             type="text"
             inputMode="decimal"
-            placeholder="np. 132"
-            value={draft.bpmText}
-            onChange={(event) => onChange({ ...draft, bpmText: event.target.value })}
+            placeholder="np. 32"
+            value={draft.cpmText}
+            onChange={(event) => onChange(updateCpmText(draft, event.target.value))}
           />
-        </label>
+          <span className="field-hint">Cyki na minutę — źródło prawdy tempa (cps = cpm / 60).</span>
+        </div>
+        <div className="field">
+          <div className="field-head">
+            <label htmlFor="block-bpm">BPM</label>
+            {draft.bpmOverridden ? (
+              <button
+                type="button"
+                className="field-reset"
+                onClick={() => onChange(resetBpmOverride(draft))}
+                disabled={!isValidTempo(cpmValue)}
+              >
+                Przywróć z CPM
+              </button>
+            ) : (
+              <span className="field-hint">z CPM</span>
+            )}
+          </div>
+          <input
+            id="block-bpm"
+            type="text"
+            inputMode="decimal"
+            placeholder="np. 128"
+            value={draft.bpmText}
+            onChange={(event) => onChange(updateBpmText(draft, event.target.value))}
+          />
+          <span className="field-hint">Opis tempa. Możesz nadpisać wartość wyliczoną z CPM.</span>
+        </div>
         <label className="field field-wide">
           <span>Tagi (oddzielone przecinkami)</span>
           <input

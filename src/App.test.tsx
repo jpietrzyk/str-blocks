@@ -111,10 +111,34 @@ describe('App', () => {
     await waitFor(() =>
       expect(engineMocks.play).toHaveBeenCalledWith(
         'note("c3 e3 g3")\n  .s("sawtooth")\n  .lpf(800)',
-        { bpm: 120 },
+        { cpm: 30 },
       ),
     );
     expect(await screen.findByText(/Gra:/)).toBeInTheDocument();
+  });
+
+  it('używa CPM jako tempa odtwarzania i pozwala nadpisać BPM z konwersji', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });
+    await openWith(workspace, user);
+
+    await user.type(await screen.findByLabelText('CPM'), '32');
+    const bpmInput = screen.getByLabelText('BPM');
+    expect(bpmInput).toHaveValue('128');
+
+    await user.clear(bpmInput);
+    await user.type(bpmInput, '130');
+    await user.click(screen.getByRole('button', { name: 'Zapisz' }));
+
+    await waitFor(() => expect(workspace.getFile('bas')).toContain('cpm: 32'));
+    const saved = workspace.getFile('bas')!;
+    expect(saved).toContain('bpm_hint: 130');
+
+    await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
+    await waitFor(() => expect(engineMocks.play).toHaveBeenCalledWith('note("c3")', { cpm: 32 }));
+
+    await user.click(screen.getByRole('button', { name: 'Przywróć z CPM' }));
+    expect(bpmInput).toHaveValue('128');
   });
 
   it('waliduje dane przed zapisem i pokazuje błąd odtwarzania', async () => {
