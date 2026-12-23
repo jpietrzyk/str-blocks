@@ -7,6 +7,7 @@ import { MemoryWorkspace } from './storage/memory';
 const engineMocks = vi.hoisted(() => ({
   preload: vi.fn(async () => undefined),
   play: vi.fn(),
+  playTrack: vi.fn(),
   stop: vi.fn(),
 }));
 
@@ -25,6 +26,7 @@ vi.mock('./audio/engine', () => ({
   AudioEngine: class {
     preload = engineMocks.preload;
     play = engineMocks.play;
+    playTrack = engineMocks.playTrack;
     stop = engineMocks.stop;
   },
 }));
@@ -51,6 +53,8 @@ beforeEach(() => {
   fsMocks.pickWorkspace.mockReset();
   engineMocks.play.mockReset();
   engineMocks.play.mockResolvedValue({ ok: true });
+  engineMocks.playTrack.mockReset();
+  engineMocks.playTrack.mockResolvedValue({ ok: true });
   engineMocks.stop.mockReset();
   vi.spyOn(window, 'confirm').mockReturnValue(true);
 });
@@ -189,5 +193,78 @@ describe('App', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('File System Access API');
     expect(screen.getByRole('button', { name: 'Wybierz folder' })).toBeDisabled();
+  });
+
+  it('tworzy track z blokiem, zapisuje go i odtwarza arrangement', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });
+    await openWith(workspace, user);
+
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await user.click(await screen.findByRole('button', { name: '+ Nowy track' }));
+    const nameInput = await screen.findByLabelText('Nazwa');
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Set 1');
+    const idInput = screen.getByLabelText('Id (nazwa pliku)');
+    await user.clear(idInput);
+    await user.type(idInput, 'set-1');
+
+    await user.click(screen.getByRole('checkbox', { name: /Bas/ }));
+    await user.click(screen.getByRole('button', { name: 'Zapisz' }));
+
+    await waitFor(() => expect(workspace.getTrackFile('set-1')).toContain('id: set-1'));
+    const saved = workspace.getTrackFile('set-1')!;
+    expect(saved).toContain('name: Set 1');
+    expect(saved).toContain('cpm: 30');
+    expect(saved).toContain('- bas');
+    expect(await screen.findByText('Zapisano')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
+    await waitFor(() =>
+      expect(engineMocks.playTrack).toHaveBeenCalledWith({
+        cpm: 30,
+        blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
+        sections: [{ length: 4, blockIds: ['bas'] }],
+      }),
+    );
+    expect(await screen.findByText(/Gra:/)).toBeInTheDocument();
+    expect(engineMocks.playTrack).toHaveBeenCalledTimes(1);
+  });
+
+  it('edytuje sekcje tracka, ostrzega o brakujących blokach i usuwa track', async () => {
+    const user = userEvent.setup();
+    const trackSource = [
+      'id: set-1',
+      'name: Set 1',
+      'cpm: 30',
+      'sections:',
+      '  - name: Intro',
+      '    length: 4',
+      '    blocks:',
+      '      - bas',
+      '      - ghost',
+      '',
+    ].join('\n');
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource,
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+
+    expect(await screen.findByText(/Brakujące bloki:/)).toHaveTextContent('ghost');
+
+    await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Brak bloku o id "ghost".');
+    expect(engineMocks.playTrack).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Duplikuj' }));
+    expect(screen.getByLabelText('Nazwa sekcji 2')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Usuń sekcję 2' }));
+    expect(screen.queryByLabelText('Nazwa sekcji 2')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Usuń' }));
+    await waitFor(() => expect(workspace.getTrackFile('set-1')).toBeUndefined());
+    expect(window.confirm).toHaveBeenCalled();
   });
 });

@@ -11,3 +11,4 @@ Pomysły i rozkminy
 ## Plany
 
 - `doc/plans/01-mvp-block-library.md` - MVP: biblioteka bloków `.strudel.md` z odsłuchem solo (React + Vite + TypeScript + `@strudel/web`)
+- `doc/plans/02-track-arrangement.md` - składanie tracków z bloków: format `tracks/<id>.track.yaml`, sekcje, odsłuch arrangementu

@@ -1,4 +1,5 @@
 import { cpmToCps } from '../domain/tempo';
+import type { TrackPlaybackPlan } from '../domain/track';
 import { errorMessage } from '../utils/errors';
 import type { PlayOptions, PlayResult, StrudelRuntime } from './types';
 
@@ -66,6 +67,70 @@ export class AudioEngine {
         this.lastEvalError = null;
       }
       await strudel.evaluate(trimmed, true);
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+    if (token !== this.playToken) {
+      this.hush();
+      return { ok: true };
+    }
+    if (this.lastEvalError) {
+      return { ok: false, error: errorMessage(this.lastEvalError) };
+    }
+    return { ok: true };
+  }
+
+  async playTrack(plan: TrackPlaybackPlan): Promise<PlayResult> {
+    const token = ++this.playToken;
+    if (!plan.sections.some((section) => section.blockIds.length > 0)) {
+      return { ok: false, error: 'Track nie zawiera żadnych bloków.' };
+    }
+    try {
+      await this.preload();
+    } catch (error) {
+      return { ok: false, error: `Nie udało się uruchomić silnika Strudel: ${errorMessage(error)}` };
+    }
+    if (token !== this.playToken) {
+      return { ok: true };
+    }
+    const strudel = this.strudel;
+    if (!strudel) {
+      return { ok: false, error: 'Silnik Strudel nie jest gotowy.' };
+    }
+
+    this.lastEvalError = null;
+    this.hush();
+    try {
+      await strudel.evaluate(`setcps(${cpmToCps(plan.cpm)})`, false);
+      if (token !== this.playToken) {
+        return { ok: true };
+      }
+      if (this.lastEvalError) {
+        return { ok: false, error: errorMessage(this.lastEvalError) };
+      }
+      this.lastEvalError = null;
+
+      const patterns = new Map<string, unknown>();
+      for (const block of plan.blocks) {
+        let pattern: unknown;
+        try {
+          pattern = await strudel.evaluatePattern(block.code);
+        } catch (error) {
+          return { ok: false, error: `Blok "${block.name}" (${block.id}): ${errorMessage(error)}` };
+        }
+        if (token !== this.playToken) {
+          this.hush();
+          return { ok: true };
+        }
+        patterns.set(block.id, pattern);
+      }
+
+      const sections = plan.sections.map((section) => ({
+        length: section.length,
+        patterns: section.blockIds.map((blockId) => patterns.get(blockId)),
+      }));
+      const pattern = strudel.arrangePattern(sections);
+      await strudel.playPattern(pattern);
     } catch (error) {
       return { ok: false, error: errorMessage(error) };
     }

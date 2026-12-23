@@ -7,10 +7,19 @@ import {
   validateBlockForSave,
   type Block,
 } from '../domain/block';
+import {
+  parseTrack,
+  parseTrackIdFromFileName,
+  serializeTrack,
+  trackFileName,
+  validateTrackForSave,
+  type Track,
+} from '../domain/track';
 import { errorMessage, errorName } from '../utils/errors';
 import {
   WorkspaceAccessError,
   WorkspaceConflictError,
+  type TrackListing,
   type Workspace,
   type WorkspaceIssue,
   type WorkspaceListing,
@@ -18,6 +27,7 @@ import {
 
 const HANDLE_KEY = 'str-blocks:workspace-handle';
 const BLOCKS_DIR = 'blocks';
+const TRACKS_DIR = 'tracks';
 
 export function isFileSystemAccessSupported(): boolean {
   return typeof window !== 'undefined' && 'showDirectoryPicker' in window;
@@ -60,7 +70,7 @@ export class FsWorkspace implements Workspace {
 
   async listBlocks(): Promise<WorkspaceListing> {
     await this.ensureAccess(false);
-    const dir = await this.getBlocksDir(false);
+    const dir = await this.getSubdir(BLOCKS_DIR, false);
     if (!dir) {
       return { blocks: [], issues: [] };
     }
@@ -85,16 +95,64 @@ export class FsWorkspace implements Workspace {
     if (errors.length) {
       throw new Error(errors.join(' '));
     }
+    await this.writeFile(BLOCKS_DIR, block.id, previousId, serializeBlock(block), 'Blok');
+  }
+
+  async deleteBlock(id: string): Promise<void> {
+    await this.deleteFile(BLOCKS_DIR, id);
+  }
+
+  async listTracks(): Promise<TrackListing> {
+    await this.ensureAccess(false);
+    const dir = await this.getSubdir(TRACKS_DIR, false);
+    if (!dir) {
+      return { tracks: [], issues: [] };
+    }
+    const tracks: Track[] = [];
+    const issues: WorkspaceIssue[] = [];
+    for await (const entry of dir.values()) {
+      if (entry.kind !== 'file' || !parseTrackIdFromFileName(entry.name)) {
+        continue;
+      }
+      try {
+        const file = await (entry as FileSystemFileHandle).getFile();
+        tracks.push(parseTrack(await file.text()));
+      } catch (error) {
+        issues.push({ fileName: entry.name, message: errorMessage(error) });
+      }
+    }
+    return { tracks, issues };
+  }
+
+  async writeTrack(track: Track, previousId?: string): Promise<void> {
+    const errors = validateTrackForSave(track);
+    if (errors.length) {
+      throw new Error(errors.join(' '));
+    }
+    await this.writeFile(TRACKS_DIR, track.id, previousId, serializeTrack(track), 'Track');
+  }
+
+  async deleteTrack(id: string): Promise<void> {
+    await this.deleteFile(TRACKS_DIR, id);
+  }
+
+  private async writeFile(
+    dirName: string,
+    id: string,
+    previousId: string | undefined,
+    content: string,
+    kind: string,
+  ): Promise<void> {
     await this.ensureAccess(true);
-    const dir = await this.getBlocksDir(true);
-    const fileName = blockFileName(block.id);
-    if (block.id !== previousId && (await fileExists(dir, fileName))) {
-      throw new WorkspaceConflictError(`Blok o id "${block.id}" już istnieje.`);
+    const dir = await this.getSubdir(dirName, true);
+    const fileName = this.fileNameFor(dirName, id);
+    if (id !== previousId && (await fileExists(dir, fileName))) {
+      throw new WorkspaceConflictError(`${kind} o id "${id}" już istnieje.`);
     }
     const fileHandle = await dir.getFileHandle(fileName, { create: true });
     const writable = await fileHandle.createWritable();
     try {
-      await writable.write(serializeBlock(block));
+      await writable.write(content);
       await writable.close();
     } catch (error) {
       try {
@@ -104,18 +162,22 @@ export class FsWorkspace implements Workspace {
       }
       throw error;
     }
-    if (previousId && previousId !== block.id) {
-      await removeIfExists(dir, blockFileName(previousId));
+    if (previousId && previousId !== id) {
+      await removeIfExists(dir, this.fileNameFor(dirName, previousId));
     }
   }
 
-  async deleteBlock(id: string): Promise<void> {
+  private fileNameFor(dirName: string, id: string): string {
+    return dirName === TRACKS_DIR ? trackFileName(id) : blockFileName(id);
+  }
+
+  private async deleteFile(dirName: string, id: string): Promise<void> {
     await this.ensureAccess(true);
-    const dir = await this.getBlocksDir(false);
+    const dir = await this.getSubdir(dirName, false);
     if (!dir) {
       return;
     }
-    await removeIfExists(dir, blockFileName(id));
+    await removeIfExists(dir, this.fileNameFor(dirName, id));
   }
 
   private async ensureAccess(interactive: boolean): Promise<void> {
@@ -129,11 +191,11 @@ export class FsWorkspace implements Workspace {
     }
   }
 
-  private async getBlocksDir(create: true): Promise<FileSystemDirectoryHandle>;
-  private async getBlocksDir(create: false): Promise<FileSystemDirectoryHandle | null>;
-  private async getBlocksDir(create: boolean): Promise<FileSystemDirectoryHandle | null> {
+  private async getSubdir(dirName: string, create: true): Promise<FileSystemDirectoryHandle>;
+  private async getSubdir(dirName: string, create: false): Promise<FileSystemDirectoryHandle | null>;
+  private async getSubdir(dirName: string, create: boolean): Promise<FileSystemDirectoryHandle | null> {
     try {
-      return await this.root.getDirectoryHandle(BLOCKS_DIR, { create });
+      return await this.root.getDirectoryHandle(dirName, { create });
     } catch (error) {
       if (!create && errorName(error) === 'NotFoundError') {
         return null;

@@ -75,7 +75,7 @@ export function BlockList({
           </p>
         ) : (
           blocks.map((block) => {
-            const isPlaying = playing?.source === 'list' && playing.id === block.id;
+            const isPlaying = playing?.kind === 'block' && playing.source === 'list' && playing.id === block.id;
             const isSelected = selectedId === block.id;
             return (
               <div key={block.id} className={`block-item ${isSelected ? 'selected' : ''}`} role="listitem">
