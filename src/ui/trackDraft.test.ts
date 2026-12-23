@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
+import { validateTrackForSave } from '../domain/track';
 import {
   addSectionDraft,
   buildTrackFromDraft,
   draftFromTrack,
+  draftTimelineLength,
   duplicateSection,
-  moveSection,
+  parseStartInput,
   removeSection,
+  sectionLength,
+  sectionStart,
   toggleSectionBlock,
+  trackDraftSignature,
   updateSection,
   type TrackDraft,
 } from './trackDraft';
@@ -36,7 +41,18 @@ describe('trackDraft', () => {
     expect(buildTrackFromDraft(draftFromTrack(track))).toEqual(track);
   });
 
-  it('dodaje, duplikuje, przesuwa i usuwa sekcje', () => {
+  it('oznacza błędny start w walidacji zamiast go zgubić', () => {
+    const track = buildTrackFromDraft({
+      ...draft(),
+      sections: [{ name: 'A', startText: 'abc', lengthText: '4', blocks: ['drums'], extra: {} }],
+    });
+
+    expect(validateTrackForSave(track)).toContain('Sekcja "A" musi mieć nieujemną liczbę całkowitą startu.');
+    expect(parseStartInput('  ')).toBeUndefined();
+    expect(parseStartInput('2.5')).toBe(2.5);
+  });
+
+  it('dodaje klip na końcu timeline, duplikuje za oryginałem i usuwa', () => {
     let next = addSectionDraft(draft());
     expect(next.sections).toHaveLength(3);
     expect(next.sections[2].startText).toBe('12');
@@ -47,17 +63,35 @@ describe('trackDraft', () => {
     expect(next.sections[1].startText).toBe('4');
     expect(next.sections[1].blocks).not.toBe(next.sections[0].blocks);
 
-    next = moveSection(next, 0, 1);
-    expect(next.sections.map((section) => section.name)).toEqual(['Intro', 'Intro', 'Drop', '']);
-    expect(moveSection(next, 0, -1)).toBe(next);
-
     next = removeSection(next, 2);
     expect(next.sections.map((section) => section.name)).toEqual(['Intro', 'Intro', '']);
   });
 
+  it('liczy długość timeline z nakładania i przerw', () => {
+    const overlapping: TrackDraft = {
+      ...draft(),
+      sections: [
+        { name: 'Bass', startText: '0', lengthText: '16', blocks: ['bass'], extra: {} },
+        { name: 'Lead', startText: '8', lengthText: '4', blocks: ['lead'], extra: {} },
+        { name: 'Outro', startText: '22', lengthText: '2', blocks: [], extra: {} },
+      ],
+    };
+
+    expect(draftTimelineLength(overlapping)).toBe(24);
+    expect(sectionStart(overlapping.sections[1])).toBe(8);
+    expect(sectionLength(overlapping.sections[1])).toBe(4);
+  });
+
+  it('uwzględnia start w sygnaturze szkicu', () => {
+    const base = draft();
+    const moved = updateSection(base, 0, { startText: '2' });
+
+    expect(trackDraftSignature(moved)).not.toBe(trackDraftSignature(base));
+  });
+
   it('aktualizuje sekcję i przełącza bloki', () => {
-    let next = updateSection(draft(), 0, { name: 'Wstęp', lengthText: '2' });
-    expect(next.sections[0]).toMatchObject({ name: 'Wstęp', lengthText: '2' });
+    let next = updateSection(draft(), 0, { name: 'Wstęp', startText: '1', lengthText: '2' });
+    expect(next.sections[0]).toMatchObject({ name: 'Wstęp', startText: '1', lengthText: '2' });
 
     next = toggleSectionBlock(next, 0, 'drums');
     expect(next.sections[0].blocks).toEqual([]);

@@ -42,8 +42,8 @@ export function buildTrackFromDraft(draft: TrackDraft): Track {
     cpm: parseTempoInput(draft.cpmText) ?? 0,
     sections: draft.sections.map((section) => ({
       name: section.name.trim() || undefined,
-      start: parseTempoInput(section.startText) ?? 0,
-      length: parseTempoInput(section.lengthText) ?? 0,
+      start: parseStartInput(section.startText) ?? Number.NaN,
+      length: parseLengthInput(section.lengthText) ?? 0,
       blocks: [...section.blocks],
       extra: { ...section.extra },
     })),
@@ -61,19 +61,33 @@ export function trackDraftSignature(draft: TrackDraft): string {
   });
 }
 
-function sectionStart(section: TrackSectionDraft): number {
-  return parseTempoInput(section.startText) ?? 0;
+export function parseStartInput(text: string): number | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : undefined;
 }
 
-function sectionLength(section: TrackSectionDraft): number {
-  return parseTempoInput(section.lengthText) ?? 0;
+export function parseLengthInput(text: string): number | undefined {
+  return parseTempoInput(text);
+}
+
+export function sectionStart(section: TrackSectionDraft): number | undefined {
+  return parseStartInput(section.startText);
+}
+
+export function sectionLength(section: TrackSectionDraft): number | undefined {
+  return parseLengthInput(section.lengthText);
 }
 
 export function draftTimelineLength(draft: Pick<TrackDraft, 'sections'>): number {
-  return draft.sections.reduce(
-    (total, section) => Math.max(total, sectionStart(section) + sectionLength(section)),
-    0,
-  );
+  return draft.sections.reduce((total, section) => {
+    const start = sectionStart(section) ?? 0;
+    const length = sectionLength(section) ?? 0;
+    return Math.max(total, start + length);
+  }, 0);
 }
 
 export function addSectionDraft(draft: TrackDraft): TrackDraft {
@@ -108,7 +122,7 @@ export function duplicateSection(draft: TrackDraft, index: number): TrackDraft {
   }
   const copy: TrackSectionDraft = {
     ...section,
-    startText: String(sectionStart(section) + sectionLength(section)),
+    startText: String((sectionStart(section) ?? 0) + (sectionLength(section) ?? 0)),
     blocks: [...section.blocks],
     extra: { ...section.extra },
   };
@@ -116,16 +130,6 @@ export function duplicateSection(draft: TrackDraft, index: number): TrackDraft {
     ...draft,
     sections: [...draft.sections.slice(0, index + 1), copy, ...draft.sections.slice(index + 1)],
   };
-}
-
-export function moveSection(draft: TrackDraft, index: number, direction: -1 | 1): TrackDraft {
-  const target = index + direction;
-  if (target < 0 || target >= draft.sections.length) {
-    return draft;
-  }
-  const sections = [...draft.sections];
-  [sections[index], sections[target]] = [sections[target], sections[index]];
-  return { ...draft, sections };
 }
 
 export function toggleSectionBlock(draft: TrackDraft, index: number, blockId: string): TrackDraft {

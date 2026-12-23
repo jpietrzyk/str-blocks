@@ -121,9 +121,9 @@ Nowe zależności nie są potrzebne — timeline rysujemy na zwykłych elementac
 - [x] **1. Spike audio** — sprawdzić `seqPLoop` i wariant własnego `stack` w headless Chromium/Node: powtarzanie vs rozciąganie wzorca, faza od startu klipu, nakładanie, przerwy, brak wybrzmiewania po stopie, zawijanie pętli, mutacja wejścia i długość liczba z ostatniego stopu. Wybrać implementację i zapisać wynik tutaj.
 - [x] **2. Format i model timeline'u** — rozszerzyć `TrackSection` o `start`, parser (domyślny start dla starych plików), serializer z jawnym `start`, walidację, `total` oraz plan odtwarzania z klipami; testy starego formatu, nakładania, przerw, kolejności, błędnych wartości i round-tripu.
 - [x] **3. Kompilacja i odsłuch** — `timelinePattern` w runtime, `PatternClip` w typach, `playTrack` na klipach; testy silnika z atrapą runtime i realnym `Pattern` (nakładanie, długość klipu, pętla, błąd bloku, Stop w trakcie kompilacji).
-- [ ] **4. Logika szkicu** — `startText`, operacje dodawania/duplikowania/usuwania klipów, podsumowanie `total`, dirty-state; testy `trackDraft`.
-- [ ] **5. Timeline UI** — komponent `Timeline`, linijka, tory i klipy, pola start/długość/stop, komunikaty walidacji, aktualizacja edytora i listy; testy renderowania pozycji, edycji liczbowej, zaznaczania i podsumowania.
-- [ ] **6. Przeciąganie i dopracowanie** — drag/resize ze snapowaniem i ograniczeniami, obsługa klawiatury, dopracowanie stylów i responsywności; testy logiki przeliczania pozycji + ręczny smoke.
+- [x] **4. Logika szkicu** — `startText`, operacje dodawania/duplikowania/usuwania klipów, podsumowanie `total`, dirty-state; testy `trackDraft`.
+- [x] **5. Timeline UI** — komponent `Timeline`, linijka, tory i klipy, pola start/długość/stop, komunikaty walidacji, aktualizacja edytora i listy; testy renderowania pozycji, edycji liczbowej, zaznaczania i podsumowania.
+- [x] **6. Przeciąganie i dopracowanie** — drag/resize ze snapowaniem i ograniczeniami, obsługa klawiatury, dopracowanie stylów i responsywności; testy logiki przeliczania pozycji + ręczny smoke.
 - [ ] **7. Dokończenie** — aktualizacja README (format timeline'u, nakładanie, semantyka pętli i fazy, migracja starych tracków), pełne `pnpm test`, `pnpm lint`, `pnpm build` oraz ręczny smoke w Chromium: nakładające się klipy, przerwy, zapis/odczyt, pętla, Stop, przełączanie blok/track i brakujący blok.
 
 ### Wynik spike'u audio
