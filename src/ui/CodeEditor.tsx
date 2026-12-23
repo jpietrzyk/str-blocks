@@ -3,6 +3,7 @@ import { basicSetup } from 'codemirror';
 import { javascript } from '@codemirror/lang-javascript';
 import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
+import { oneDark } from '@codemirror/theme-one-dark';
 
 interface CodeEditorProps {
   value: string;
@@ -31,8 +32,8 @@ export function CodeEditor({ value, onChange, ariaLabel }: CodeEditorProps) {
         extensions: [
           basicSetup,
           javascript(),
+          oneDark,
           EditorView.lineWrapping,
-          EditorView.theme({}, { dark: true }),
           EditorView.contentAttributes.of({ 'aria-label': ariaLabel }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
