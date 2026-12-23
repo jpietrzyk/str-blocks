@@ -1,6 +1,6 @@
 # str-blocks
 
-Prosta przeglądarkowa biblioteka bloków kodu Strudel z odsłuchem solo. Bloki zapisują się jako pliki `.strudel.md` w lokalnym folderze (podkatalog `blocks/`), który możesz wersjonować Gitem.
+Prosta przeglądarkowa biblioteka bloków kodu Strudel z odsłuchem solo i możliwością składania ich w tracki. Bloki zapisują się jako pliki `.strudel.md` w lokalnym folderze (katalog `blocks/`), a tracki jako `tracks/<id>.track.yaml`. Folder możesz wersjonować Gitem.
 
 ## Wymagania
 
@@ -23,7 +23,7 @@ pnpm build       # typecheck + build produkcyjny
 pnpm preview     # podgląd builda
 ```
 
-Po otwarciu aplikacji wybierz folder roboczy. Aplikacja czyta i zapisuje bloki w `blocks/<id>.strudel.md`, a katalog `blocks/` tworzy przy pierwszym zapisie.
+Po otwarciu aplikacji wybierz folder roboczy. Aplikacja czyta i zapisuje bloki w `blocks/<id>.strudel.md` (katalog `blocks/` tworzy przy pierwszym zapisie) oraz tracki w `tracks/<id>.track.yaml`. W topbarze przełączasz się między widokiem **Bloki** i **Tracki**.
 
 ## Format bloku
 
@@ -53,6 +53,39 @@ note("f1 f1 <g#1 ab1> f1")
 - Kod bloku to wyrażenie zwracające `Pattern` — bez `.play()` i bez `setcps()`. Aplikacja przy odsłuchu sama zatrzymuje poprzedni pattern, ustawia tempo z `cpm` i ewaluuje kod.
 - Błędne pliki nie blokują biblioteki — są pokazywane jako problemy na liście.
 
+## Format tracka
+
+`tracks/<id>.track.yaml`:
+
+```yaml
+id: set-01
+name: Set 01
+cpm: 32
+sections:
+  - name: Intro
+    length: 4
+    blocks:
+      - drums-break-02
+      - bass-acid-01
+  - name: Przerwa
+    length: 2
+    blocks: []
+  - name: Drop
+    length: 8
+    blocks:
+      - drums-break-02
+      - bass-acid-01
+      - lead-arp-01
+```
+
+- Track referencjonuje bloki po `id` i nie duplikuje ich kodu — odtwarzana jest aktualna zapisana wersja bloku z workspace.
+- Sekcje grają po kolei; bloki w jednej sekcji grają równocześnie (`stack`), a sekcje są składane przez `arrange`.
+- `length` to długość sekcji w cyklach (przy 4/4 jeden cykl = jeden takt). Pusta lista `blocks` oznacza ciszę.
+- `cpm` tracka jest źródłem prawdy tempa i nadpisuje tempo pojedynczych bloków.
+- `id` jest równy nazwie pliku; zmiana `id` zmienia nazwę pliku. Nieznane pola są zachowywane.
+- Brakujące bloki są pokazywane jako problem w edytorze i blokują odsłuch tracka.
+- Track zapętla się po przejściu wszystkich sekcji; zatrzymuje go przycisk Stop.
+
 ## Stack
 
 - React + Vite + TypeScript
@@ -69,7 +102,8 @@ Przy starcie silnik rejestruje syntezatory, brzmienia ZZFX, instrumenty General 
 ## Ograniczenia MVP
 
 - Tylko Chromium (brak fallbacku dla Firefoksa/Safari).
-- Brak składania tracków/arrangementu — to kolejny etap.
+- Brak timeline'u z dowolnym pozycjonowaniem klipów, overrides per blok/sekcja (gain, mute/solo, efekty) i eksportu audio.
+- Brak automatycznej propagacji zmiany `id`/usunięcia bloku do tracków — wiszące referencje są pokazywane jako brakujące bloki.
 - Domyślne brzmienia i sample wymagają internetu (soundfonty `gm_*` dociągają pliki przy pierwszym użyciu); pełny offline nie jest jeszcze obsługiwany.
 - Brak integracji z Gitem w UI — pliki commitujesz sam.
 

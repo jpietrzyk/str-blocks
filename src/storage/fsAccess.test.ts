@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createBlockTemplate } from '../domain/block';
+import { createTrackTemplate, serializeTrack } from '../domain/track';
 import { FsWorkspace } from './fsAccess';
 import { WorkspaceAccessError, WorkspaceConflictError } from './workspace';
 
@@ -168,5 +169,42 @@ describe('FsWorkspace', () => {
     await expect(workspace.listBlocks()).rejects.toBeInstanceOf(WorkspaceAccessError);
     expect(await workspace.requestAccess()).toBe(true);
     await expect(workspace.listBlocks()).resolves.toEqual({ blocks: [], issues: [] });
+  });
+
+  it('zapisuje tracki w katalogu tracks i zmienia nazwę pliku przy zmianie id', async () => {
+    const root = new FakeDir('repo');
+    const workspace = new FsWorkspace(asHandle(root));
+    const track = {
+      ...createTrackTemplate('set', 'Set'),
+      sections: [{ name: 'Intro', length: 4, blocks: ['beat'], extra: {} }],
+    };
+
+    await workspace.writeTrack(track);
+    expect(root.dirs.get('tracks')?.files.get('set.track.yaml')?.content).toBe(serializeTrack(track));
+    expect((await workspace.listTracks()).tracks).toEqual([track]);
+
+    await workspace.writeTrack({ ...track, id: 'set-2' }, 'set');
+    expect([...(root.dirs.get('tracks')?.files.keys() ?? [])]).toEqual(['set-2.track.yaml']);
+    await expect(workspace.writeTrack({ ...track, id: 'set-2', name: 'Inny' })).rejects.toBeInstanceOf(
+      WorkspaceConflictError,
+    );
+
+    await workspace.deleteTrack('set-2');
+    expect(root.dirs.get('tracks')?.files.size).toBe(0);
+    expect(await workspace.listTracks()).toEqual({ tracks: [], issues: [] });
+  });
+
+  it('raportuje błędne pliki w katalogu tracks', async () => {
+    const root = new FakeDir('repo');
+    const tracksDir = new FakeDir('tracks');
+    tracksDir.files.set('broken.track.yaml', Object.assign(new FakeFile('broken.track.yaml'), { content: 'zepsuty' }));
+    tracksDir.files.set('notes.txt', Object.assign(new FakeFile('notes.txt'), { content: 'ignorowane' }));
+    root.dirs.set('tracks', tracksDir);
+
+    const workspace = new FsWorkspace(asHandle(root));
+    const listing = await workspace.listTracks();
+
+    expect(listing.tracks).toEqual([]);
+    expect(listing.issues).toEqual([{ fileName: 'broken.track.yaml', message: expect.any(String) }]);
   });
 });

@@ -18,6 +18,7 @@ export function PlayerBar({ playing, busy, error, onStop }: PlayerBarProps) {
           ) : playing ? (
             <>
               Gra: <strong>{playing.name}</strong>
+              {playing.kind === 'track' && <span className="badge">track</span>}
             </>
           ) : (
             'Nic nie gra'

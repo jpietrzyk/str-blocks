@@ -14,9 +14,19 @@ import {
 } from '@strudel/webaudio';
 import { transpiler } from '@strudel/transpiler';
 import { miniAllStrings } from '@strudel/mini';
-import { evalScope, Pattern, setClockTime, setTime } from '@strudel/core';
+import {
+  arrange,
+  evalScope,
+  evaluate as evaluateCode,
+  isPattern,
+  Pattern,
+  setClockTime,
+  setTime,
+  silence,
+  stack,
+} from '@strudel/core';
 import { prebakeSounds } from './prebake';
-import type { StrudelInitOptions, StrudelRuntime } from './types';
+import type { PatternSection, StrudelInitOptions, StrudelRuntime } from './types';
 
 let repl: StrudelRepl | null = null;
 let initDone: Promise<unknown> | null = null;
@@ -35,6 +45,30 @@ function hushGlobal(): void {
 
 function evaluateGlobal(code: string, autoplay = true): Promise<unknown> {
   return requireRepl().evaluate(code, autoplay);
+}
+
+async function evaluatePatternGlobal(code: string): Promise<unknown> {
+  const trimmed = code.trim();
+  if (!trimmed) {
+    throw new Error('Kod bloku jest pusty.');
+  }
+  const { pattern } = await evaluateCode(trimmed, transpiler);
+  if (!isPattern(pattern)) {
+    throw new Error('Kod bloku nie zwraca patternu Strudel.');
+  }
+  return pattern;
+}
+
+function arrangePatternGlobal(sections: PatternSection[]): unknown {
+  const arranged = sections.map((section) => {
+    const sectionPattern = section.patterns.length === 0 ? silence : stack(...section.patterns);
+    return [section.length, sectionPattern] as [number, unknown];
+  });
+  return arrange(...arranged);
+}
+
+function playPatternGlobal(pattern: unknown): Promise<unknown> {
+  return requireRepl().setPattern(pattern, true);
 }
 
 function installPlayMethod(): void {
@@ -93,5 +127,8 @@ export const strudelRuntime: StrudelRuntime = {
   initAudioOnFirstClick: () => initAudioOnFirstClick(),
   initStrudel: (options) => initRuntime(options),
   evaluate: (code, autoplay = true) => requireRepl().evaluate(code, autoplay),
+  evaluatePattern: (code) => evaluatePatternGlobal(code),
+  arrangePattern: (sections) => arrangePatternGlobal(sections),
+  playPattern: (pattern) => playPatternGlobal(pattern),
   hush: () => hushGlobal(),
 };

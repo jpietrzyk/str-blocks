@@ -1,6 +1,15 @@
 declare module '@strudel/core' {
   export const Pattern: { prototype: Record<string, unknown> };
+  export const silence: unknown;
+  export function isPattern(value: unknown): boolean;
   export function evalScope(...args: unknown[]): Promise<unknown[]>;
+  export function evaluate(
+    code: string,
+    transpiler?: unknown,
+    options?: Record<string, unknown>,
+  ): Promise<{ pattern: unknown; meta?: unknown }>;
+  export function stack(...patterns: unknown[]): unknown;
+  export function arrange(...sections: [number, unknown][]): unknown;
   export function setTime(getTime: () => number): void;
   export function setClockTime(getTime: () => number): void;
 }

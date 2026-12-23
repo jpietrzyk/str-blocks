@@ -7,10 +7,18 @@ export interface StrudelInitOptions {
   [key: string]: unknown;
 }
 
+export interface PatternSection {
+  length: number;
+  patterns: unknown[];
+}
+
 export interface StrudelRuntime {
   initAudioOnFirstClick(): Promise<unknown>;
   initStrudel(options?: StrudelInitOptions): Promise<unknown>;
   evaluate(code: string, autoplay?: boolean): Promise<unknown>;
+  evaluatePattern(code: string): Promise<unknown>;
+  arrangePattern(sections: PatternSection[]): unknown;
+  playPattern(pattern: unknown): Promise<unknown>;
   hush(): void;
 }
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createBlockTemplate } from '../domain/block';
+import { createTrackTemplate, serializeTrack } from '../domain/track';
 import { MemoryWorkspace } from './memory';
 import { WorkspaceConflictError } from './workspace';
 
@@ -69,5 +70,41 @@ describe('MemoryWorkspace', () => {
     await expect(workspace.writeBlock({ ...createBlockTemplate('beat', 'Beat'), name: ' ' })).rejects.toThrow(
       /Nazwa/,
     );
+  });
+
+  it('zapisuje, listuje, zmienia nazwę i usuwa tracki', async () => {
+    const workspace = new MemoryWorkspace();
+    const track = {
+      ...createTrackTemplate('set', 'Set'),
+      sections: [{ name: 'Intro', length: 4, blocks: ['beat'], extra: {} }],
+    };
+
+    await workspace.writeTrack(track);
+    expect(workspace.getTrackFile('set')).toBe(serializeTrack(track));
+    expect((await workspace.listTracks()).tracks).toEqual([track]);
+
+    await workspace.writeTrack({ ...track, id: 'set-2' }, 'set');
+    expect(workspace.getTrackFile('set')).toBeUndefined();
+    expect(workspace.getTrackFile('set-2')).toContain('id: set-2');
+
+    await expect(workspace.writeTrack({ ...track, id: 'set-2', name: 'Inny' })).rejects.toBeInstanceOf(
+      WorkspaceConflictError,
+    );
+
+    await workspace.deleteTrack('set-2');
+    expect((await workspace.listTracks()).tracks).toEqual([]);
+  });
+
+  it('raportuje błędne pliki tracków i waliduje przed zapisem', async () => {
+    const workspace = new MemoryWorkspace('test', {
+      'broken.track.yaml': 'nie jest trackiem',
+    });
+
+    const listing = await workspace.listTracks();
+    expect(listing.tracks).toEqual([]);
+    expect(listing.issues).toHaveLength(1);
+    expect(listing.issues[0].fileName).toBe('broken.track.yaml');
+
+    await expect(workspace.writeTrack(createTrackTemplate('set', 'Set'))).rejects.toThrow(/co najmniej jeden blok/);
   });
 });

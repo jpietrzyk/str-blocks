@@ -8,25 +8,47 @@ import {
   type Block,
 } from './domain/block';
 import {
+  buildTrackPlayback,
+  createTrackTemplate,
+  uniqueTrackId,
+  validateTrackForSave,
+  type Track,
+} from './domain/track';
+import {
   isFileSystemAccessSupported,
   loadRememberedWorkspace,
   pickWorkspace,
   type FsWorkspace,
 } from './storage/fsAccess';
-import type { Workspace, WorkspaceListing } from './storage/workspace';
+import type { TrackListing, Workspace, WorkspaceListing } from './storage/workspace';
 import { BlockEditor } from './ui/BlockEditor';
 import { BlockList } from './ui/BlockList';
 import { Landing } from './ui/Landing';
 import { PlayerBar } from './ui/PlayerBar';
+import { TrackEditor } from './ui/TrackEditor';
+import { TrackList } from './ui/TrackList';
 import { buildDraftBlock, draftFromBlock, draftSignature, type BlockDraft } from './ui/draft';
 import { collectTags, filterBlocks, sortBlocks } from './ui/listFilters';
+import {
+  buildTrackFromDraft,
+  draftFromTrack,
+  trackDraftSignature,
+  type TrackDraft,
+} from './ui/trackDraft';
 import type { PlayingState, PlaySource } from './ui/types';
 import { errorMessage, isAbortError } from './utils/errors';
 
 const audioEngine = new AudioEngine();
 
+type WorkspaceMode = 'blocks' | 'tracks';
+
 interface EditorState {
   draft: BlockDraft | null;
+  baseline: string | null;
+}
+
+interface TrackEditorState {
+  draft: TrackDraft | null;
   baseline: string | null;
 }
 
@@ -38,20 +60,38 @@ function isDraftDirty(editor: EditorState): boolean {
   return draft.originalId === null || baseline === null || draftSignature(draft) !== baseline;
 }
 
+function isTrackDraftDirty(editor: TrackEditorState): boolean {
+  const { draft, baseline } = editor;
+  if (!draft) {
+    return false;
+  }
+  return draft.originalId === null || baseline === null || trackDraftSignature(draft) !== baseline;
+}
+
+function sortTracks(tracks: Track[]): Track[] {
+  return [...tracks].sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export default function App() {
   const [supported] = useState(() => isFileSystemAccessSupported());
   const [remembered, setRemembered] = useState<FsWorkspace | null>(null);
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [listing, setListing] = useState<WorkspaceListing | null>(null);
+  const [trackListing, setTrackListing] = useState<TrackListing | null>(null);
+  const [mode, setMode] = useState<WorkspaceMode>('blocks');
   const [opening, setOpening] = useState(false);
   const [loadingListing, setLoadingListing] = useState(false);
   const [landingError, setLandingError] = useState<string | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [trackQuery, setTrackQuery] = useState('');
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState>({ draft: null, baseline: null });
+  const [trackEditor, setTrackEditor] = useState<TrackEditorState>({ draft: null, baseline: null });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [trackSaving, setTrackSaving] = useState(false);
+  const [trackSaveError, setTrackSaveError] = useState<string | null>(null);
   const [playing, setPlaying] = useState<PlayingState | null>(null);
   const [playBusy, setPlayBusy] = useState(false);
   const [playError, setPlayError] = useState<string | null>(null);
@@ -59,6 +99,8 @@ export default function App() {
 
   const draft = editor.draft;
   const dirty = isDraftDirty(editor);
+  const trackDraft = trackEditor.draft;
+  const trackDirty = isTrackDraftDirty(trackEditor);
 
   useEffect(() => {
     void audioEngine.preload().catch(() => {});
@@ -82,7 +124,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!dirty) {
+    if (!dirty && !trackDirty) {
       return;
     }
     const handler = (event: BeforeUnloadEvent) => {
@@ -90,7 +132,7 @@ export default function App() {
     };
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
-  }, [dirty]);
+  }, [dirty, trackDirty]);
 
   const blocks = useMemo(() => listing?.blocks ?? [], [listing]);
   const tags = useMemo(() => collectTags(blocks), [blocks]);
@@ -99,6 +141,16 @@ export default function App() {
     () => filterBlocks(blocks, query, effectiveActiveTag),
     [blocks, query, effectiveActiveTag],
   );
+  const tracks = useMemo(() => trackListing?.tracks ?? [], [trackListing]);
+  const filteredTracks = useMemo(() => {
+    const needle = trackQuery.trim().toLowerCase();
+    if (!needle) {
+      return tracks;
+    }
+    return tracks.filter(
+      (track) => track.name.toLowerCase().includes(needle) || track.id.toLowerCase().includes(needle),
+    );
+  }, [tracks, trackQuery]);
 
   const openWorkspace = useCallback(async (nextWorkspace: Workspace) => {
     audioEngine.stop();
@@ -108,19 +160,33 @@ export default function App() {
     setPlayError(null);
     setWorkspace(nextWorkspace);
     setListing(null);
+    setTrackListing(null);
+    setMode('blocks');
     setEditor({ draft: null, baseline: null });
+    setTrackEditor({ draft: null, baseline: null });
     setSaveError(null);
+    setTrackSaveError(null);
     setQuery('');
+    setTrackQuery('');
     setActiveTag(null);
     setWorkspaceError(null);
     setLoadingListing(true);
     try {
-      const nextListing = await nextWorkspace.listBlocks();
+      const [nextListing, nextTrackListing] = await Promise.all([
+        nextWorkspace.listBlocks(),
+        nextWorkspace.listTracks(),
+      ]);
       setListing(nextListing);
+      setTrackListing(nextTrackListing);
       const first = sortBlocks(nextListing.blocks)[0];
       if (first) {
         const nextDraft = draftFromBlock(first);
         setEditor({ draft: nextDraft, baseline: draftSignature(nextDraft) });
+      }
+      const firstTrack = sortTracks(nextTrackListing.tracks)[0];
+      if (firstTrack) {
+        const nextTrackDraft = draftFromTrack(firstTrack);
+        setTrackEditor({ draft: nextTrackDraft, baseline: trackDraftSignature(nextTrackDraft) });
       }
     } catch (error) {
       setWorkspaceError(errorMessage(error));
@@ -133,6 +199,12 @@ export default function App() {
     const nextDraft = draftFromBlock(block);
     setEditor({ draft: nextDraft, baseline: draftSignature(nextDraft) });
     setSaveError(null);
+  }, []);
+
+  const selectTrackInternal = useCallback((track: Track) => {
+    const nextDraft = draftFromTrack(track);
+    setTrackEditor({ draft: nextDraft, baseline: trackDraftSignature(nextDraft) });
+    setTrackSaveError(null);
   }, []);
 
   function reconcileDraft(nextBlocks: Block[]) {
@@ -149,6 +221,25 @@ export default function App() {
       }
       const nextDraft = draftFromBlock(nextBlock);
       return { draft: nextDraft, baseline: draftSignature(nextDraft) };
+    });
+  }
+
+  function reconcileTrackDraft(nextTracks: Track[]) {
+    setTrackEditor((current) => {
+      if (isTrackDraftDirty(current)) {
+        return current;
+      }
+      const sorted = sortTracks(nextTracks);
+      const currentTrack = current.draft;
+      const found = currentTrack?.originalId
+        ? sorted.find((track) => track.id === currentTrack.originalId)
+        : undefined;
+      const nextTrack = found ?? sorted[0];
+      if (!nextTrack) {
+        return { draft: null, baseline: null };
+      }
+      const nextDraft = draftFromTrack(nextTrack);
+      return { draft: nextDraft, baseline: trackDraftSignature(nextDraft) };
     });
   }
 
@@ -191,7 +282,7 @@ export default function App() {
   }
 
   async function handleChangeWorkspace() {
-    if (dirty && !window.confirm('Masz niezapisane zmiany. Zmiana folderu je porzuci. Kontynuować?')) {
+    if ((dirty || trackDirty) && !window.confirm('Masz niezapisane zmiany. Zmiana folderu je porzuci. Kontynuować?')) {
       return;
     }
     setWorkspaceError(null);
@@ -216,9 +307,14 @@ export default function App() {
     setWorkspaceError(null);
     setLoadingListing(true);
     try {
-      const nextListing = await workspace.listBlocks();
+      const [nextListing, nextTrackListing] = await Promise.all([
+        workspace.listBlocks(),
+        workspace.listTracks(),
+      ]);
       setListing(nextListing);
+      setTrackListing(nextTrackListing);
       reconcileDraft(nextListing.blocks);
+      reconcileTrackDraft(nextTrackListing.tracks);
     } catch (error) {
       setWorkspaceError(errorMessage(error));
     } finally {
@@ -274,7 +370,9 @@ export default function App() {
     const savedDraft: BlockDraft = { ...draft, block, originalId: block.id };
     setEditor({ draft: savedDraft, baseline: draftSignature(savedDraft) });
     setPlaying((current) =>
-      current && (current.id === draft.originalId || current.id === block.id)
+      current &&
+      current.kind === 'block' &&
+      (current.id === draft.originalId || current.id === block.id)
         ? { ...current, id: block.id, name: block.name }
         : current,
     );
@@ -305,7 +403,7 @@ export default function App() {
       setSaving(false);
       return;
     }
-    if (playing && (playing.id === id || playing.id === draft.block.id)) {
+    if (playing && playing.kind === 'block' && (playing.id === id || playing.id === draft.block.id)) {
       playRequestRef.current += 1;
       audioEngine.stop();
       setPlaying(null);
@@ -344,6 +442,126 @@ export default function App() {
     }
   }
 
+  function handleSelectTrack(track: Track) {
+    if (track.id === trackEditor.draft?.originalId) {
+      return;
+    }
+    if (trackDirty && !window.confirm('Masz niezapisane zmiany tracka. Porzucić je?')) {
+      return;
+    }
+    selectTrackInternal(track);
+  }
+
+  function handleNewTrack() {
+    if (trackDirty && !window.confirm('Masz niezapisane zmiany tracka. Porzucić je?')) {
+      return;
+    }
+    const existingIds = tracks.map((track) => track.id);
+    const id = uniqueTrackId('nowy-track', existingIds);
+    const track = createTrackTemplate(id, 'Nowy track');
+    setTrackEditor({ draft: draftFromTrack(track, null), baseline: null });
+    setTrackSaveError(null);
+  }
+
+  function handleTrackDraftChange(nextDraft: TrackDraft) {
+    setTrackEditor((current) => ({ ...current, draft: nextDraft }));
+    setTrackSaveError(null);
+  }
+
+  async function handleSaveTrack() {
+    if (!workspace || !trackDraft || !trackDirty || trackSaving) {
+      return;
+    }
+    const track = buildTrackFromDraft(trackDraft);
+    const errors = validateTrackForSave(track);
+    if (errors.length) {
+      setTrackSaveError(errors.join(' '));
+      return;
+    }
+    setTrackSaving(true);
+    setTrackSaveError(null);
+    try {
+      await workspace.writeTrack(track, trackDraft.originalId ?? undefined);
+    } catch (error) {
+      setTrackSaveError(errorMessage(error));
+      setTrackSaving(false);
+      return;
+    }
+    const savedDraft: TrackDraft = { ...trackDraft, id: track.id, name: track.name, originalId: track.id };
+    setTrackEditor({ draft: savedDraft, baseline: trackDraftSignature(savedDraft) });
+    setPlaying((current) =>
+      current &&
+      current.kind === 'track' &&
+      (current.id === trackDraft.originalId || current.id === track.id)
+        ? { ...current, id: track.id, name: track.name }
+        : current,
+    );
+    try {
+      const nextTrackListing = await workspace.listTracks();
+      setTrackListing(nextTrackListing);
+    } catch (error) {
+      setWorkspaceError(errorMessage(error));
+    } finally {
+      setTrackSaving(false);
+    }
+  }
+
+  async function handleDeleteTrack() {
+    if (!workspace || !trackDraft || trackDraft.originalId === null) {
+      return;
+    }
+    const id = trackDraft.originalId;
+    if (!window.confirm(`Usunąć track "${trackDraft.name}" (${id})? Plik zostanie usunięty z dysku.`)) {
+      return;
+    }
+    setTrackSaving(true);
+    setTrackSaveError(null);
+    try {
+      await workspace.deleteTrack(id);
+    } catch (error) {
+      setTrackSaveError(errorMessage(error));
+      setTrackSaving(false);
+      return;
+    }
+    if (playing && playing.kind === 'track' && (playing.id === id || playing.id === trackDraft.id)) {
+      playRequestRef.current += 1;
+      audioEngine.stop();
+      setPlaying(null);
+      setPlayBusy(false);
+      setPlayError(null);
+    }
+    try {
+      const nextTrackListing = await workspace.listTracks();
+      setTrackListing(nextTrackListing);
+      const nextTrack = sortTracks(nextTrackListing.tracks)[0];
+      if (nextTrack) {
+        const nextDraft = draftFromTrack(nextTrack);
+        setTrackEditor({ draft: nextDraft, baseline: trackDraftSignature(nextDraft) });
+      } else {
+        setTrackEditor({ draft: null, baseline: null });
+      }
+    } catch (error) {
+      setWorkspaceError(errorMessage(error));
+    } finally {
+      setTrackSaving(false);
+    }
+  }
+
+  function handleDiscardTrack() {
+    if (!trackDraft) {
+      return;
+    }
+    const originalId = trackDraft.originalId;
+    const fallback = originalId ? tracks.find((track) => track.id === originalId) : undefined;
+    const nextTrack = fallback ?? (originalId === null ? sortTracks(tracks)[0] : undefined);
+    if (nextTrack) {
+      selectTrackInternal(nextTrack);
+    } else {
+      setTrackEditor({ draft: null, baseline: null });
+      setTrackSaveError(null);
+    }
+  }
+
   async function playBlock(block: Block, source: PlaySource) {
     const requestId = ++playRequestRef.current;
     setPlayError(null);
@@ -355,7 +573,7 @@ export default function App() {
     }
     setPlayBusy(false);
     if (result.ok) {
-      setPlaying({ id: block.id, name: block.name, source });
+      setPlaying({ kind: 'block', id: block.id, name: block.name, source });
     } else {
       setPlaying(null);
       setPlayError(result.error);
@@ -371,6 +589,42 @@ export default function App() {
       return;
     }
     void playBlock(buildDraftBlock(draft), 'editor');
+  }
+
+  async function playTrack(track: Track, source: PlaySource) {
+    const requestId = ++playRequestRef.current;
+    setPlayError(null);
+    const playback = buildTrackPlayback(track, blocks);
+    if (!playback.ok) {
+      audioEngine.stop();
+      setPlaying(null);
+      setPlayBusy(false);
+      setPlayError(playback.errors.join(' '));
+      return;
+    }
+    setPlayBusy(true);
+    const result = await audioEngine.playTrack(playback.plan);
+    if (requestId !== playRequestRef.current) {
+      return;
+    }
+    setPlayBusy(false);
+    if (result.ok) {
+      setPlaying({ kind: 'track', id: track.id, name: track.name, source });
+    } else {
+      setPlaying(null);
+      setPlayError(result.error);
+    }
+  }
+
+  function handlePlayTrackFromList(track: Track) {
+    void playTrack(track, 'track-list');
+  }
+
+  function handlePlayTrackFromEditor() {
+    if (!trackDraft) {
+      return;
+    }
+    void playTrack(buildTrackFromDraft(trackDraft), 'track-editor');
   }
 
   function handleStop() {
@@ -403,6 +657,24 @@ export default function App() {
             {workspace.name}
           </span>
         </div>
+        <div className="mode-switch" role="group" aria-label="Tryb pracy">
+          <button
+            type="button"
+            className={mode === 'blocks' ? 'active' : ''}
+            aria-pressed={mode === 'blocks'}
+            onClick={() => setMode('blocks')}
+          >
+            Bloki
+          </button>
+          <button
+            type="button"
+            className={mode === 'tracks' ? 'active' : ''}
+            aria-pressed={mode === 'tracks'}
+            onClick={() => setMode('tracks')}
+          >
+            Tracki
+          </button>
+        </div>
         <div className="topbar-actions">
           <button type="button" onClick={() => void handleRefresh()} disabled={loadingListing}>
             Odśwież
@@ -414,23 +686,40 @@ export default function App() {
       </header>
 
       <div className="workspace">
-        <BlockList
-          blocks={filteredBlocks}
-          totalCount={blocks.length}
-          query={query}
-          onQueryChange={setQuery}
-          tags={tags}
-          activeTag={effectiveActiveTag}
-          onActiveTagChange={setActiveTag}
-          selectedId={draft?.originalId ?? null}
-          playing={playing}
-          busy={playBusy}
-          issues={listing?.issues ?? []}
-          onSelect={handleSelect}
-          onPlay={handlePlayFromList}
-          onStop={handleStop}
-          onNew={handleNewBlock}
-        />
+        {mode === 'blocks' ? (
+          <BlockList
+            blocks={filteredBlocks}
+            totalCount={blocks.length}
+            query={query}
+            onQueryChange={setQuery}
+            tags={tags}
+            activeTag={effectiveActiveTag}
+            onActiveTagChange={setActiveTag}
+            selectedId={draft?.originalId ?? null}
+            playing={playing}
+            busy={playBusy}
+            issues={listing?.issues ?? []}
+            onSelect={handleSelect}
+            onPlay={handlePlayFromList}
+            onStop={handleStop}
+            onNew={handleNewBlock}
+          />
+        ) : (
+          <TrackList
+            tracks={filteredTracks}
+            totalCount={tracks.length}
+            query={trackQuery}
+            onQueryChange={setTrackQuery}
+            selectedId={trackDraft?.originalId ?? null}
+            playing={playing}
+            busy={playBusy}
+            issues={trackListing?.issues ?? []}
+            onSelect={handleSelectTrack}
+            onPlay={handlePlayTrackFromList}
+            onStop={handleStop}
+            onNew={handleNewTrack}
+          />
+        )}
 
         <main className="content">
           {workspaceError && (
@@ -441,30 +730,59 @@ export default function App() {
               </button>
             </div>
           )}
-          {loadingListing && !listing ? (
-            <p className="muted content-placeholder">Wczytywanie bloków...</p>
-          ) : draft ? (
-            <BlockEditor
-              draft={draft}
-              dirty={dirty}
-              isNew={draft.originalId === null}
-              saving={saving}
+          {mode === 'blocks' ? (
+            loadingListing && !listing ? (
+              <p className="muted content-placeholder">Wczytywanie bloków...</p>
+            ) : draft ? (
+              <BlockEditor
+                draft={draft}
+                dirty={dirty}
+                isNew={draft.originalId === null}
+                saving={saving}
+                busy={playBusy}
+                playing={playing?.kind === 'block' && playing.source === 'editor'}
+                error={saveError}
+                onChange={handleDraftChange}
+                onSave={() => void handleSave()}
+                onDelete={() => void handleDelete()}
+                onDiscard={handleDiscard}
+                onPlay={handlePlayFromEditor}
+                onStop={handleStop}
+              />
+            ) : (
+              <div className="content-placeholder">
+                <p className="muted">
+                  {listing && listing.blocks.length === 0
+                    ? 'Ten folder nie ma jeszcze bloków. Stwórz pierwszy po lewej.'
+                    : 'Wybierz blok z listy albo stwórz nowy.'}
+                </p>
+              </div>
+            )
+          ) : loadingListing && !trackListing ? (
+            <p className="muted content-placeholder">Wczytywanie tracków...</p>
+          ) : trackDraft ? (
+            <TrackEditor
+              draft={trackDraft}
+              blocks={blocks}
+              dirty={trackDirty}
+              isNew={trackDraft.originalId === null}
+              saving={trackSaving}
               busy={playBusy}
-              playing={playing?.source === 'editor'}
-              error={saveError}
-              onChange={handleDraftChange}
-              onSave={() => void handleSave()}
-              onDelete={() => void handleDelete()}
-              onDiscard={handleDiscard}
-              onPlay={handlePlayFromEditor}
+              playing={playing?.kind === 'track' && playing.source === 'track-editor'}
+              error={trackSaveError}
+              onChange={handleTrackDraftChange}
+              onSave={() => void handleSaveTrack()}
+              onDelete={() => void handleDeleteTrack()}
+              onDiscard={handleDiscardTrack}
+              onPlay={handlePlayTrackFromEditor}
               onStop={handleStop}
             />
           ) : (
             <div className="content-placeholder">
               <p className="muted">
-                {listing && listing.blocks.length === 0
-                  ? 'Ten folder nie ma jeszcze bloków. Stwórz pierwszy po lewej.'
-                  : 'Wybierz blok z listy albo stwórz nowy.'}
+                {trackListing && trackListing.tracks.length === 0
+                  ? 'Ten folder nie ma jeszcze tracków. Stwórz pierwszy po lewej.'
+                  : 'Wybierz track z listy albo stwórz nowy.'}
               </p>
             </div>
           )}
