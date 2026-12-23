@@ -216,6 +216,7 @@ describe('App', () => {
     const saved = workspace.getTrackFile('set-1')!;
     expect(saved).toContain('name: Set 1');
     expect(saved).toContain('cpm: 30');
+    expect(saved).toContain('start: 0');
     expect(saved).toContain('- bas');
     expect(await screen.findByText('Zapisano')).toBeInTheDocument();
 
@@ -224,7 +225,8 @@ describe('App', () => {
       expect(engineMocks.playTrack).toHaveBeenCalledWith({
         cpm: 30,
         blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
-        sections: [{ length: 4, blockIds: ['bas'] }],
+        clips: [{ start: 0, length: 4, blockIds: ['bas'] }],
+        totalLength: 4,
       }),
     );
     expect(await screen.findByText(/Gra:/)).toBeInTheDocument();
@@ -267,4 +269,76 @@ describe('App', () => {
     await waitFor(() => expect(workspace.getTrackFile('set-1')).toBeUndefined());
     expect(window.confirm).toHaveBeenCalled();
   });
+  it('edytuje start i koniec klipów na timeline, zapisuje je i odtwarza nakładanie', async () => {
+    const user = userEvent.setup();
+    const trackSource = [
+      'id: set-1',
+      'name: Set 1',
+      'cpm: 30',
+      'sections:',
+      '  - name: Bass',
+      '    start: 0',
+      '    length: 4',
+      '    blocks:',
+      '      - bas',
+      '  - name: Lead',
+      '    start: 4',
+      '    length: 4',
+      '    blocks:',
+      '      - bas',
+      '',
+    ].join('\n');
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource,
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+
+    expect(await screen.findByRole('region', { name: 'Timeline' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Klip Bass (start 0, długość 4)' })).toHaveStyle({
+      left: '0px',
+      width: '160px',
+    });
+
+    const startInput = screen.getByLabelText('Start sekcji 2 (cykle)');
+    await user.clear(startInput);
+    await user.type(startInput, '2');
+    expect(screen.getByRole('button', { name: 'Klip Lead (start 2, długość 4)' })).toHaveStyle({
+      left: '80px',
+      top: '54px',
+    });
+
+    const stopInput = screen.getByLabelText('Koniec sekcji 1 (cykle)');
+    await user.clear(stopInput);
+    await user.type(stopInput, '6');
+    expect(screen.getByLabelText('Długość sekcji 1 (cykle)')).toHaveValue('6');
+    expect(screen.getByText('2 sekcji · 6 cykli (takty 4/4)')).toBeInTheDocument();
+
+    const leadClip = screen.getByRole('button', { name: 'Klip Lead (start 2, długość 4)' });
+    await user.click(leadClip);
+    expect(screen.getByRole('region', { name: 'Sekcja 2' })).toHaveAttribute('aria-current', 'true');
+
+    await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
+    await waitFor(() =>
+      expect(engineMocks.playTrack).toHaveBeenCalledWith({
+        cpm: 30,
+        blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
+        clips: [
+          { start: 0, length: 6, blockIds: ['bas'] },
+          { start: 2, length: 4, blockIds: ['bas'] },
+        ],
+        totalLength: 6,
+      }),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Zapisz' }));
+    await waitFor(() => {
+      const saved = workspace.getTrackFile('set-1')!;
+      expect(saved).toContain('start: 0');
+      expect(saved).toContain('start: 2');
+      expect(saved).toContain('length: 6');
+    });
+  });
+
 });

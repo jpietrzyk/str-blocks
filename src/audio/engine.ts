@@ -82,7 +82,7 @@ export class AudioEngine {
 
   async playTrack(plan: TrackPlaybackPlan): Promise<PlayResult> {
     const token = ++this.playToken;
-    if (!plan.sections.some((section) => section.blockIds.length > 0)) {
+    if (!plan.clips.some((clip) => clip.blockIds.length > 0)) {
       return { ok: false, error: 'Track nie zawiera żadnych bloków.' };
     }
     try {
@@ -125,11 +125,12 @@ export class AudioEngine {
         patterns.set(block.id, pattern);
       }
 
-      const sections = plan.sections.map((section) => ({
-        length: section.length,
-        patterns: section.blockIds.map((blockId) => patterns.get(blockId)),
+      const clips = plan.clips.map((clip) => ({
+        start: clip.start,
+        length: clip.length,
+        patterns: clip.blockIds.map((blockId) => patterns.get(blockId)),
       }));
-      const pattern = strudel.arrangePattern(sections);
+      const pattern = strudel.timelinePattern(clips, plan.totalLength);
       await strudel.playPattern(pattern);
     } catch (error) {
       return { ok: false, error: errorMessage(error) };

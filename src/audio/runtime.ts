@@ -15,18 +15,19 @@ import {
 import { transpiler } from '@strudel/transpiler';
 import { miniAllStrings } from '@strudel/mini';
 import {
-  arrange,
   evalScope,
   evaluate as evaluateCode,
+  Fraction,
   isPattern,
   Pattern,
+  pure,
   setClockTime,
   setTime,
   silence,
   stack,
 } from '@strudel/core';
 import { prebakeSounds } from './prebake';
-import type { PatternSection, StrudelInitOptions, StrudelRuntime } from './types';
+import type { PatternClip, StrudelInitOptions, StrudelRuntime } from './types';
 
 let repl: StrudelRepl | null = null;
 let initDone: Promise<unknown> | null = null;
@@ -59,12 +60,21 @@ async function evaluatePatternGlobal(code: string): Promise<unknown> {
   return pattern;
 }
 
-function arrangePatternGlobal(sections: PatternSection[]): unknown {
-  const arranged = sections.map((section) => {
-    const sectionPattern = section.patterns.length === 0 ? silence : stack(...section.patterns);
-    return [section.length, sectionPattern] as [number, unknown];
+function timelinePatternGlobal(clips: PatternClip[], totalLength: number): unknown {
+  if (!Number.isInteger(totalLength) || totalLength < 1) {
+    throw new Error('Długość timeline\u2019u musi być dodatnią liczbą całkowitą.');
+  }
+  const normalized = clips.filter((clip) => clip.length > 0);
+  if (normalized.length === 0) {
+    return silence;
+  }
+  const parts = normalized.map((clip) => {
+    const clipPattern = clip.patterns.length === 0 ? silence : stack(...clip.patterns);
+    const start = Fraction(clip.start).div(totalLength);
+    const stop = Fraction(clip.start + clip.length).div(totalLength);
+    return pure(clipPattern).compress(start, stop);
   });
-  return arrange(...arranged);
+  return stack(...parts).slow(totalLength).restartJoin();
 }
 
 function playPatternGlobal(pattern: unknown): Promise<unknown> {
@@ -128,7 +138,7 @@ export const strudelRuntime: StrudelRuntime = {
   initStrudel: (options) => initRuntime(options),
   evaluate: (code, autoplay = true) => requireRepl().evaluate(code, autoplay),
   evaluatePattern: (code) => evaluatePatternGlobal(code),
-  arrangePattern: (sections) => arrangePatternGlobal(sections),
+  timelinePattern: (clips, totalLength) => timelinePatternGlobal(clips, totalLength),
   playPattern: (pattern) => playPatternGlobal(pattern),
   hush: () => hushGlobal(),
 };

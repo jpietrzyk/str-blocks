@@ -1,10 +1,17 @@
+import { useMemo, useState } from 'react';
 import type { Block } from '../domain/block';
-import type { TrackDraft } from './trackDraft';
+import { validateTrackForSave } from '../domain/track';
+import { Timeline } from './Timeline';
+import type { TrackDraft, TrackSectionDraft } from './trackDraft';
 import {
   addSectionDraft,
+  buildTrackFromDraft,
+  draftTimelineLength,
   duplicateSection,
-  moveSection,
+  parseLengthInput,
   removeSection,
+  sectionLength,
+  sectionStart,
   toggleSectionBlock,
   updateSection,
 } from './trackDraft';
@@ -42,14 +49,51 @@ export function TrackEditor({
   onPlay,
   onStop,
 }: TrackEditorProps) {
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const blockIds = new Set(blocks.map((block) => block.id));
   const missingBlocks = [
     ...new Set(draft.sections.flatMap((section) => section.blocks).filter((id) => !blockIds.has(id))),
   ];
-  const totalLength = draft.sections.reduce((sum, section) => {
-    const value = Number(section.lengthText.trim().replace(',', '.'));
-    return sum + (Number.isFinite(value) ? value : 0);
-  }, 0);
+  const totalLength = draftTimelineLength(draft);
+  const validationErrors = useMemo(
+    () => validateTrackForSave(buildTrackFromDraft(draft)),
+    [draft],
+  );
+
+  function handleAddSection() {
+    const next = addSectionDraft(draft);
+    onChange(next);
+    setSelectedIndex(next.sections.length - 1);
+  }
+
+  function handleDuplicateSection(index: number) {
+    onChange(duplicateSection(draft, index));
+    setSelectedIndex(index + 1);
+  }
+
+  function handleRemoveSection(index: number) {
+    onChange(removeSection(draft, index));
+    setSelectedIndex((current) => {
+      if (current === null) {
+        return null;
+      }
+      if (current === index) {
+        return null;
+      }
+      return current > index ? current - 1 : current;
+    });
+  }
+
+  function handleStopChange(section: TrackSectionDraft, index: number, stopText: string) {
+    const stop = parseLengthInput(stopText);
+    const start = sectionStart(section) ?? 0;
+    const lengthText = stop === undefined ? '' : String(stop - start);
+    onChange(updateSection(draft, index, { lengthText }));
+  }
+
+  function handleClipChange(index: number, start: number, length: number) {
+    onChange(updateSection(draft, index, { startText: String(start), lengthText: String(length) }));
+  }
 
   return (
     <section className="editor" aria-label="Edytor tracka">
@@ -144,10 +188,25 @@ export function TrackEditor({
         </div>
       </div>
 
+      <Timeline
+        draft={draft}
+        selectedIndex={selectedIndex}
+        onSelect={setSelectedIndex}
+        onChangeClip={handleClipChange}
+      />
+
+      {validationErrors.length > 0 && (
+        <div className="track-warning track-validation" role="status">
+          {validationErrors.map((message) => (
+            <p key={message}>{message}</p>
+          ))}
+        </div>
+      )}
+
       <div className="sections-section">
         <div className="sections-header">
-          <h3>Sekcje</h3>
-          <button type="button" onClick={() => onChange(addSectionDraft(draft))}>
+          <h3>Klipy / sekcje</h3>
+          <button type="button" onClick={handleAddSection}>
             + Dodaj sekcję
           </button>
         </div>
@@ -156,108 +215,125 @@ export function TrackEditor({
           <p className="muted">Brak sekcji. Dodaj pierwszą sekcję.</p>
         ) : (
           <div className="sections-list">
-            {draft.sections.map((section, index) => (
-              <section key={index} className="section-card" aria-label={`Sekcja ${index + 1}`}>
-                <div className="section-card-head">
-                  <strong>Sekcja {index + 1}</strong>
-                  <div className="section-actions">
-                    <button
-                      type="button"
-                      onClick={() => onChange(moveSection(draft, index, -1))}
-                      disabled={index === 0}
-                      aria-label={`Przesuń sekcję ${index + 1} w górę`}
-                    >
-                      ↑
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onChange(moveSection(draft, index, 1))}
-                      disabled={index === draft.sections.length - 1}
-                      aria-label={`Przesuń sekcję ${index + 1} w dół`}
-                    >
-                      ↓
-                    </button>
-                    <button type="button" onClick={() => onChange(duplicateSection(draft, index))}>
-                      Duplikuj
-                    </button>
-                    <button
-                      type="button"
-                      className="danger"
-                      onClick={() => onChange(removeSection(draft, index))}
-                      aria-label={`Usuń sekcję ${index + 1}`}
-                    >
-                      Usuń
-                    </button>
+            {draft.sections.map((section, index) => {
+              const start = sectionStart(section);
+              const length = sectionLength(section);
+              const stop = start !== undefined && length !== undefined ? start + length : undefined;
+              const selected = selectedIndex === index;
+              return (
+                <section
+                  key={index}
+                  className={`section-card ${selected ? 'selected' : ''}`}
+                  aria-label={`Sekcja ${index + 1}`}
+                  aria-current={selected ? 'true' : undefined}
+                >
+                  <div className="section-card-head">
+                    <strong>Sekcja {index + 1}</strong>
+                    <div className="section-actions">
+                      <button type="button" onClick={() => handleDuplicateSection(index)}>
+                        Duplikuj
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        onClick={() => handleRemoveSection(index)}
+                        aria-label={`Usuń sekcję ${index + 1}`}
+                      >
+                        Usuń
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                <div className="section-fields">
-                  <label className="field">
-                    <span>Nazwa sekcji {index + 1}</span>
-                    <input
-                      type="text"
-                      placeholder={`Sekcja ${index + 1}`}
-                      value={section.name}
-                      onChange={(event) => onChange(updateSection(draft, index, { name: event.target.value }))}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Długość sekcji {index + 1} (cykle)</span>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={section.lengthText}
-                      onChange={(event) => onChange(updateSection(draft, index, { lengthText: event.target.value }))}
-                    />
-                  </label>
-                </div>
+                  <div className="section-fields">
+                    <label className="field">
+                      <span>Nazwa sekcji {index + 1}</span>
+                      <input
+                        type="text"
+                        placeholder={`Sekcja ${index + 1}`}
+                        value={section.name}
+                        onChange={(event) => onChange(updateSection(draft, index, { name: event.target.value }))}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Start sekcji {index + 1} (cykle)</span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={section.startText}
+                        onChange={(event) =>
+                          onChange(updateSection(draft, index, { startText: event.target.value }))
+                        }
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Długość sekcji {index + 1} (cykle)</span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={section.lengthText}
+                        onChange={(event) =>
+                          onChange(updateSection(draft, index, { lengthText: event.target.value }))
+                        }
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Koniec sekcji {index + 1} (cykle)</span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={stop === undefined ? '' : String(stop)}
+                        onChange={(event) => handleStopChange(section, index, event.target.value)}
+                      />
+                    </label>
+                  </div>
 
-                <div className="section-blocks">
-                  <span className="field-hint">Bloki w tej sekcji (grają równocześnie):</span>
-                  {blocks.length === 0 ? (
-                    <p className="muted">Brak dostępnych bloków w bibliotece.</p>
-                  ) : (
-                    <div className="block-picker">
-                      {blocks.map((block) => (
-                        <label key={block.id} className="block-option">
-                          <input
-                            type="checkbox"
-                            checked={section.blocks.includes(block.id)}
-                            onChange={() => onChange(toggleSectionBlock(draft, index, block.id))}
-                          />
-                          <span>{block.name}</span>
-                          <code>{block.id}</code>
-                        </label>
-                      ))}
-                    </div>
-                  )}
-                  {section.blocks.some((id) => !blockIds.has(id)) && (
-                    <div className="missing-blocks">
-                      {section.blocks
-                        .filter((id) => !blockIds.has(id))
-                        .map((id) => (
-                          <span key={id} className="missing-block">
-                            Brak: <code>{id}</code>
-                            <button
-                              type="button"
-                              aria-label={`Usuń brakujący blok ${id}`}
-                              onClick={() =>
-                                onChange(
-                                  updateSection(draft, index, {
-                                    blocks: section.blocks.filter((blockId) => blockId !== id),
-                                  }),
-                                )
-                              }
-                            >
-                              ×
-                            </button>
-                          </span>
+                  <div className="section-blocks">
+                    <span className="field-hint">Bloki w tej sekcji (grają równocześnie):</span>
+                    {blocks.length === 0 ? (
+                      <p className="muted">Brak dostępnych bloków w bibliotece.</p>
+                    ) : (
+                      <div className="block-picker">
+                        {blocks.map((block) => (
+                          <label key={block.id} className="block-option">
+                            <input
+                              type="checkbox"
+                              checked={section.blocks.includes(block.id)}
+                              onChange={() => onChange(toggleSectionBlock(draft, index, block.id))}
+                            />
+                            <span>{block.name}</span>
+                            <code>{block.id}</code>
+                          </label>
                         ))}
-                    </div>
-                  )}
-                </div>
-              </section>
-            ))}
+                      </div>
+                    )}
+                    {section.blocks.some((id) => !blockIds.has(id)) && (
+                      <div className="missing-blocks">
+                        {section.blocks
+                          .filter((id) => !blockIds.has(id))
+                          .map((id) => (
+                            <span key={id} className="missing-block">
+                              Brak: <code>{id}</code>
+                              <button
+                                type="button"
+                                aria-label={`Usuń brakujący blok ${id}`}
+                                onClick={() =>
+                                  onChange(
+                                    updateSection(draft, index, {
+                                      blocks: section.blocks.filter((blockId) => blockId !== id),
+                                    }),
+                                  )
+                                }
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                      </div>
+                    )}
+                  </div>
+                </section>
+              );
+            })}
           </div>
         )}
       </div>

@@ -62,29 +62,36 @@ id: set-01
 name: Set 01
 cpm: 32
 sections:
-  - name: Intro
-    length: 4
+  - name: Bass
+    start: 0
+    length: 16
+    blocks:
+      - bass-acid-01
+  - name: Drums
+    start: 4
+    length: 12
     blocks:
       - drums-break-02
-      - bass-acid-01
-  - name: Przerwa
-    length: 2
-    blocks: []
-  - name: Drop
+  - name: Lead
+    start: 8
     length: 8
     blocks:
-      - drums-break-02
-      - bass-acid-01
       - lead-arp-01
+  - name: Przerwa
+    start: 20
+    length: 4
+    blocks: []
 ```
 
 - Track referencjonuje bloki po `id` i nie duplikuje ich kodu — odtwarzana jest aktualna zapisana wersja bloku z workspace.
-- Sekcje grają po kolei; bloki w jednej sekcji grają równocześnie (`stack`), a sekcje są składane przez `arrange`.
-- `length` to długość sekcji w cyklach (przy 4/4 jeden cykl = jeden takt). Pusta lista `blocks` oznacza ciszę.
+- Sekcja jest klipem na wspólnej osi czasu. `start` to nieujemna liczba całkowita cykli, a `length` to dodatnia liczba całkowita cykli (przy 4/4 jeden cykl = jeden takt); `end = start + length`.
+- Klipy mogą się nakładać i zostawiać przerwy. W nakładających się klipach bloki grają równocześnie (`stack`), a każdy klip startuje z fazą 0 i powtarza swój wzorzec w naturalnym tempie do swojego końca.
+- `start` jest opcjonalny: brak oznacza koniec poprzedniej sekcji (`0` dla pierwszej), więc stare pliki bez `start` grają sekwencyjnie jak dotychczas. Po zapisie aplikacja zapisuje `start` jawnie w każdej sekcji.
+- Cały track zapętla się po `total = max(start + length)` cykli. Pusta lista `blocks` oznacza ciszę w danym klipie.
 - `cpm` tracka jest źródłem prawdy tempa i nadpisuje tempo pojedynczych bloków.
 - `id` jest równy nazwie pliku; zmiana `id` zmienia nazwę pliku. Nieznane pola są zachowywane.
 - Brakujące bloki są pokazywane jako problem w edytorze i blokują odsłuch tracka.
-- Track zapętla się po przejściu wszystkich sekcji; zatrzymuje go przycisk Stop.
+- Odtwarzanie startuje zawsze od cyklu 0 i zatrzymuje je przycisk Stop.
 
 ## Stack
 
@@ -102,7 +109,7 @@ Przy starcie silnik rejestruje syntezatory, brzmienia ZZFX, instrumenty General 
 ## Ograniczenia MVP
 
 - Tylko Chromium (brak fallbacku dla Firefoksa/Safari).
-- Brak timeline'u z dowolnym pozycjonowaniem klipów, overrides per blok/sekcja (gain, mute/solo, efekty) i eksportu audio.
+- Brak przewijania/seekowania odtwarzania i podświetlania aktywnego klipu, overrides per blok/sekcja (gain, mute/solo, efekty), miksera i eksportu audio. Pozycje klipów są całkowitoliczbowe (bez ułamkowych przesunięć i swingu).
 - Brak automatycznej propagacji zmiany `id`/usunięcia bloku do tracków — wiszące referencje są pokazywane jako brakujące bloki.
 - Domyślne brzmienia i sample wymagają internetu (soundfonty `gm_*` dociągają pliki przy pierwszym użyciu); pełny offline nie jest jeszcze obsługiwany.
 - Brak integracji z Gitem w UI — pliki commitujesz sam.

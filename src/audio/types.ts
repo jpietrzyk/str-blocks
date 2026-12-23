@@ -7,7 +7,8 @@ export interface StrudelInitOptions {
   [key: string]: unknown;
 }
 
-export interface PatternSection {
+export interface PatternClip {
+  start: number;
   length: number;
   patterns: unknown[];
 }
@@ -17,7 +18,7 @@ export interface StrudelRuntime {
   initStrudel(options?: StrudelInitOptions): Promise<unknown>;
   evaluate(code: string, autoplay?: boolean): Promise<unknown>;
   evaluatePattern(code: string): Promise<unknown>;
-  arrangePattern(sections: PatternSection[]): unknown;
+  timelinePattern(clips: PatternClip[], totalLength: number): unknown;
   playPattern(pattern: unknown): Promise<unknown>;
   hush(): void;
 }

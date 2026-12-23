@@ -76,7 +76,7 @@ describe('MemoryWorkspace', () => {
     const workspace = new MemoryWorkspace();
     const track = {
       ...createTrackTemplate('set', 'Set'),
-      sections: [{ name: 'Intro', length: 4, blocks: ['beat'], extra: {} }],
+      sections: [{ name: 'Intro', start: 0, length: 4, blocks: ['beat'], extra: {} }],
     };
 
     await workspace.writeTrack(track);
