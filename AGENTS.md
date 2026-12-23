@@ -16,7 +16,7 @@ Stack technologiczny dobierzemy na początkowym etapie - wtedy uzupełnimy.
 
 - Frontend: React + Vite + TypeScript
 - Edytor kodu: CodeMirror 6
-- Audio: `@strudel/web` (Web Audio API)
+- Audio: moduły Strudel (`@strudel/core`, `@strudel/webaudio`, `@strudel/transpiler`, `@strudel/mini`, `@strudel/tonal`, `@strudel/edo`, `@strudel/soundfonts`) na Web Audio API; prebake soundfontów GM i domyślnych paczek sampli
 - Format bloków: `.strudel.md` (YAML frontmatter + blok kodu), parsowanie przez `js-yaml` i własny podział frontmattera
 - Przechowywanie: File System Access API + IndexedDB (`idb-keyval`) na uchwyt katalogu
 - Testy: Vitest + Testing Library

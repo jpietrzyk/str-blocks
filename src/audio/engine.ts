@@ -1,22 +1,7 @@
 import { errorMessage } from '../utils/errors';
+import type { PlayOptions, PlayResult, StrudelRuntime } from './types';
 
-export interface StrudelRuntime {
-  initAudioOnFirstClick(): Promise<unknown>;
-  initStrudel(options?: {
-    onEvalError?: (error: unknown) => void;
-    beforeStart?: () => Promise<unknown> | unknown;
-    prebake?: () => Promise<unknown>;
-    [key: string]: unknown;
-  }): Promise<unknown>;
-  evaluate(code: string, autoplay?: boolean): Promise<unknown>;
-  hush(): void;
-}
-
-export type PlayResult = { ok: true } | { ok: false; error: string };
-
-export interface PlayOptions {
-  bpm?: number;
-}
+export type { PlayOptions, PlayResult, StrudelRuntime } from './types';
 
 export interface AudioEngineDeps {
   loadStrudel?: () => Promise<StrudelRuntime>;
@@ -35,7 +20,8 @@ export class AudioEngine {
   private playToken = 0;
 
   constructor(deps: AudioEngineDeps = {}) {
-    this.loadStrudel = deps.loadStrudel ?? (() => import('@strudel/web'));
+    this.loadStrudel =
+      deps.loadStrudel ?? (() => import('./runtime').then((module) => module.strudelRuntime));
   }
 
   preload(): Promise<void> {

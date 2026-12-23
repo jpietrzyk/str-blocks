@@ -54,16 +54,20 @@ note("f1 f1 <g#1 ab1> f1")
 
 - React + Vite + TypeScript
 - CodeMirror 6 (edycja kodu)
-- `@strudel/web` (silnik audio i ewaluacja)
+- Moduły Strudel: `@strudel/core`, `@strudel/webaudio`, `@strudel/transpiler`, `@strudel/mini`, `@strudel/tonal`, `@strudel/edo`, `@strudel/soundfonts`
 - `js-yaml` + własny podział frontmattera
 - File System Access API + IndexedDB (`idb-keyval`) do zapamiętania wybranego folderu
 - Vitest + Testing Library
+
+## Dźwięki
+
+Przy starcie silnik rejestruje syntezatory, brzmienia ZZFX, instrumenty General MIDI (`gm_*`) oraz ładuje domyślne paczki sampli Strudela (drum machines, piano, Dirt-Samples, vcsl, mridangam, uzu-drumkit) z sieci. Pojedyncze nieudane pobrania nie blokują odsłuchu — trafiają jako ostrzeżenia do konsoli.
 
 ## Ograniczenia MVP
 
 - Tylko Chromium (brak fallbacku dla Firefoksa/Safari).
 - Brak składania tracków/arrangementu — to kolejny etap.
-- Domyślne brzmienia Strudel ładują się z sieci; pełny offline nie jest jeszcze obsługiwany.
+- Domyślne brzmienia i sample wymagają internetu (soundfonty `gm_*` dociągają pliki przy pierwszym użyciu); pełny offline nie jest jeszcze obsługiwany.
 - Brak integracji z Gitem w UI — pliki commitujesz sam.
 
 Plany i notatki znajdują się w `doc/`.

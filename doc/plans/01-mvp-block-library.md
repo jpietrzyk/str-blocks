@@ -45,7 +45,7 @@ Zasady:
 | --- | --- | --- |
 | UI | React + Vite + TypeScript | Jeden ekran: sidebar z listą + edytor + pasek odtwarzacza |
 | Edytor kodu | CodeMirror 6 (`@codemirror/state`, `@codemirror/view`, `@codemirror/lang-javascript`) | Na start zwykłe JS; podświetlanie mini-notation później |
-| Audio | `@strudel/web` (`initStrudel`, `evaluate`, `hush`) | Headless, pasuje do własnego UI. Do potwierdzenia w spike'u |
+| Audio | moduły `@strudel/core`, `@strudel/webaudio`, `@strudel/transpiler`, `@strudel/mini`, `@strudel/tonal`, `@strudel/edo`, `@strudel/soundfonts` | Własny cienki wrapper w `src/audio/runtime.ts` + prebake dźwięków |
 | Parsowanie | `js-yaml` + własny parser frontmattera | Frontmatter YAML + treść |
 | Przechowywanie | File System Access API + IndexedDB na uchwyt katalogu | Interfejs `Workspace` z implementacją in-memory do testów |
 | Testy | Vitest + Testing Library | Parser, serializer, logika workspace, komponent listy |
@@ -84,9 +84,11 @@ src/
 
 ### Wynik spike'u audio i odstępstwa od planu
 
-- `@strudel/web@1.4.0` wystarcza bez fallbacku: `initAudioOnFirstClick` + `initStrudel` (z `beforeStart` czekającym na gest i `onEvalError`), `evaluate`, `hush`.
+- Pierwsza wersja działała na `@strudel/web@1.4.0`, ale okazało się, że nie rejestruje soundfontów GM ani domyślnych paczek sampli, a jako samodzielny bundle nie dzieli instancji `superdough` z `@strudel/soundfonts` (rejestracja trafiałaby do innej `soundMap`). Dlatego silnik korzysta z modułów ESM: `@strudel/core`, `@strudel/webaudio`, `@strudel/transpiler`, `@strudel/mini`, `@strudel/tonal`, `@strudel/edo`, `@strudel/soundfonts`.
+- `src/audio/runtime.ts` odtwarza cienki wrapper po `@strudel/web` (`evalScope`, `webaudioRepl`, `setTime`/`setClockTime`, `Pattern.prototype.play`).
+- Prebake rejestruje syntezatory, ZZFX i soundfonty GM oraz ładuje paczki sampli: tidal-drum-machines, piano, Dirt-Samples, vcsl, mridangam, uzu-drumkit + `aliasBank`. Pakiety są ładowane przez `Promise.allSettled`, więc awaria sieci nie blokuje syntezatorów i jest logowana jako ostrzeżenie.
 - Tempo ustawiamy osobnym `evaluate('setcps(… )', false)` przed ewaluacją kodu bloku — dzięki temu numery linii w błędach zgadzają się z edytorem. Przeliczenie: `cps = bpm / 240` (BPM w 4/4).
-- Sprawdzone w headless Chromium: preload, udany odsłuch, stop, przełączanie bloków i błąd składni zwracany jako `{ ok: false, error }`.
+- Sprawdzone w headless Chromium: `gm_electric_guitar_muted` (soundfont), `s("bd sd hh*4")`, `.bank("RolandTR909")`, skala tonalna, ZZFX, stop, przełączanie bloków i błąd składni zwracany jako `{ ok: false, error }` z poprawnym numerem linii.
 - Zamiast `gray-matter` używamy `js-yaml` + własnego podziału frontmattera — `gray-matter` ciągnie `fs`/`Buffer` i nie jest przyjazny dla przeglądarki.
 - Interfejs `Workspace` zwraca `listBlocks()` jako `{ blocks, issues }`, żeby błędne pliki były widoczne na liście zamiast przerywać skanowanie. Zamiast osobnego `readBlock` edytor pracuje na bloku z listy (zapis nadpisuje plik, zmiana `id` robi rename).
 
