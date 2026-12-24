@@ -101,15 +101,17 @@ sections:
 - Linijka jest fokusowalna: `←`/`→` zmieniają cel o 1 cykl (`Shift` o 4), `Home`/`End` skaczą na skrajne cykle, a `Enter` zatwierdza seek w trakcie odtwarzania. W polu liczbowym działa `Enter`, a przy grze także przycisk **Przejdź**.
 - Podświetlane są wszystkie klipy, których przedział `[start, stop)` obejmuje bieżący cykl — również nakładające się i puste (cisza). Aktywny klip ma inny styl niż zaznaczony do edycji i atrybut `aria-current`.
 - Seek startuje z fazą wynikającą z pozycji na timelineie: klip `[8, 16)` uruchomiony od cyklu `12` gra od fazy `4` swojego wzorca. Po dojściu do końca tracka pętla wraca do `0`, a po pełnym okresie `total` znów do pozycji seeku.
-- Jeśli w chwili seeku trwa długie zdarzenie rozpoczęte wcześniej (np. `s("bd").slow(4)`), nie dostanie ono ponownego onsetu — dźwięk pojawi się od następnego ataku. To ograniczenie modelu patternów Strudela.
+- Start i seek odtwarzają od razu zdarzenia rozpoczęte wcześniej, które wciąż brzmią w wybranej pozycji, wraz z ich ogonami (release, naturalny koniec sampla/soundfontu). Wycinek startuje od offsetu odpowiadającego pozycji: sample i soundfonty od właściwego miejsca w buforze (z `speed`, `transpose`, `unit`, reverse i pętlą), a syntezatory od pozostałego czasu i przybliżonego poziomu obwiedni. Zdarzenia z onsetem dokładnie w pozycji startu nadal uruchamia scheduler, więc nie są dublowane.
+- Odtworzenie ogona zależy od źródła zdarzenia: nie rekonstruujemy pamięci delay/reverb orbity po całkowitym wygaśnięciu źródła, a retrigger syntezatora startuje modulacje (LFO, vibrato, obwiednie filtru/pitch) od nowa. Ogon jest szukany w oknie do 8 s wstecz i do 64 zdarzeń catch-up na start/seek.
 - Zmiana CPM, startu/długości klipu lub listy bloków w trakcie odtwarzania z edytora zatrzymuje grę, żeby playhead i podświetlanie odpowiadały faktycznie granemu planowi. Zmiana nazwy lub `id` nie zatrzymuje odtwarzania.
 
 ### Scrubowanie i odsłuch „scratch”
 
 - Uchwyt przy playheadzie lub znaczniku startu można przeciągnąć, żeby odsłuchać pozycję pod kursorem. Na linijce i pustym torze gest staje się scrubem po przesunięciu o około 4 px; krótkie kliknięcie nadal tylko ustawia start albo wykonuje seek.
-- Odsłuch „scratch” działa na zdarzeniach: ruch kursora w przód i w tył wyzwala krótkie, suche wycinki onsetów, które właśnie przekraczamy. To nie jest odtwarzanie wstecz, zmiana prędkości ani render wycinka audio — długie zdarzenie nie jest odtwarzane od środka, a kursor nieruchomy nie generuje dźwięku. Zaczepienie uchwytu odtwarza od razu ostatni onset z pół cyklu przed kursorem.
-- Podczas przeciągania track jest wyciszany, a powtarzane ruchy trafiają do osobnej magistrali scratch. Po zwolnieniu gestu grający track wznawia odtwarzanie od zaokrąglonego cyklu, a zatrzymany track tylko ustawia nowy cel startu. `Esc`, `pointercancel` i utrata capture anulują gest; grający track wraca wtedy do pozycji sprzed przeciągania.
-- Pierwszy scrub tracka, którego bloki nie były jeszcze skompilowane, może chwilę potrwać — pasek odtwarzacza pokazuje wtedy **Przygotowuję odsłuch...**. Podobnie pierwsze użycie niezaładowanego sampla może zostać pominięte, dopóki plik się nie wczyta.
+- Odsłuch „scratch” działa na pozycji, nie tylko na onsetach: zaczepienie lub ruch kursora wewnątrz długiego zdarzenia albo ogona odtwarza pełny pozostały wycinek od pozycji kursora, w przód i w tył. Dla sampla/soundfontu startuje od dokładnego miejsca w buforze, a dla syntezatora od obliczonej fazy obwiedni i pozostałego czasu. W przerwie ruch wraca do najbliższego przekroczonego onsetu (jak dotychczas), a zaczepienie w ciszy używa ostatniego onsetu z pół cyklu przed kursorem. Kursor nieruchomy nie generuje nowego dźwięku.
+- Wycinki scrubu grają sucho (bez `room`/`delay`), a każdy nowy wycinek zastępuje poprzedni: poprzedni głos jest wyciszany krótkim fade i odpinany, więc pełny długi wycinek nie nakłada się na kolejne ruchy. Wejście w ciszę wycisza bieżący wycinek. To nadal nie jest odtwarzanie wstecz ani zmiana prędkości renderu.
+- Podczas przeciągania track jest wyciszany, a ruchy trafiają do osobnej magistrali scratch. Po zwolnieniu gestu grający track wznawia odtwarzanie od zaokrąglonego cyklu, a zatrzymany track tylko ustawia nowy cel startu. `Esc`, `pointercancel` i utrata capture anulują gest; grający track wraca wtedy do pozycji sprzed przeciągania.
+- Pierwszy scrub tracka, którego bloki nie były jeszcze skompilowane, może chwilę potrwać — pasek odtwarzacza pokazuje wtedy **Przygotowuję odsłuch...**. Pierwsze użycie niezaładowanego sampla może zostać pominięte lub uruchomić się po jego wczytaniu, jeśli kursor nadal jest nad właściwym wycinkiem.
 
 ## Stack
 
@@ -127,7 +129,7 @@ Przy starcie silnik rejestruje syntezatory, brzmienia ZZFX, instrumenty General 
 ## Ograniczenia MVP
 
 - Tylko Chromium (brak fallbacku dla Firefoksa/Safari).
-- Brak automatycznego przewijania timeline'u za playheadem, retriggerowania długich zdarzeń rozpoczętych przed pozycją seeku, tape-style varispeed/time-stretch oraz odtwarzania zdarzeń od środka w scrubie. Brak overrides per blok/sekcja (gain, mute/solo, efekty), miksera i eksportu audio. Pozycje klipów są całkowitoliczbowe (bez ułamkowych przesunięć i swingu).
+- Brak automatycznego przewijania timeline'u za playheadem, tape-style varispeed/time-stretch, rekonstrukcji pamięci ogonów delay/reverb po wygaśnięciu źródła oraz dokładnej fazy modulacji syntezatorów przy retriggerze. Brak overrides per blok/sekcja (gain, mute/solo, efekty), miksera i eksportu audio. Pozycje klipów są całkowitoliczbowe (bez ułamkowych przesunięć i swingu).
 - Brak automatycznej propagacji zmiany `id`/usunięcia bloku do tracków — wiszące referencje są pokazywane jako brakujące bloki.
 - Domyślne brzmienia i sample wymagają internetu (soundfonty `gm_*` dociągają pliki przy pierwszym użyciu); pełny offline nie jest jeszcze obsługiwany.
 - Brak integracji z Gitem w UI — pliki commitujesz sam.

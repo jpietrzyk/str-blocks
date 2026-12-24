@@ -19,11 +19,24 @@ export interface ScrubEvent {
   handle: unknown;
 }
 
-export interface ScrubPlayOptions {
+export interface PatternEvent {
+  at: number;
+  durationCycles: number;
+  handle: unknown;
+}
+
+export interface RetriggerOptions {
   cps: number;
-  maxDurationSeconds: number;
-  releaseSeconds: number;
-  leadSeconds: number;
+  atCycle: number;
+  leadSeconds?: number;
+  drySends?: boolean;
+}
+
+export interface PreparedEventSlice {
+  event: PatternEvent;
+  value: Record<string, unknown>;
+  holdCycles: number;
+  audibleEndCycles: number;
 }
 
 export interface StrudelRuntime {
@@ -31,7 +44,12 @@ export interface StrudelRuntime {
   initStrudel(options?: StrudelInitOptions): Promise<unknown>;
   evaluate(code: string, autoplay?: boolean): Promise<unknown>;
   evaluatePattern(code: string): Promise<unknown>;
-  timelinePattern(clips: PatternClip[], totalLength: number, startCycle?: number): unknown;
+  timelinePattern(
+    clips: PatternClip[],
+    totalLength: number,
+    startCycle?: number,
+    catchUp?: PreparedEventSlice[],
+  ): unknown;
   playPattern(pattern: unknown): Promise<unknown>;
   currentCycle(): number | null;
   hush(): void;
@@ -41,8 +59,19 @@ export interface StrudelRuntime {
     toCycle: number,
     cps: number,
   ): ScrubEvent[];
-  beginScrubBus(): void;
-  playScrubEvent(event: ScrubEvent, options: ScrubPlayOptions): Promise<unknown>;
+  queryEvents(
+    pattern: unknown,
+    fromCycle: number,
+    toCycle: number,
+    cps: number,
+  ): PatternEvent[];
+  prepareEventSlice(
+    event: PatternEvent,
+    options: RetriggerOptions,
+  ): Promise<PreparedEventSlice | null>;
+  playEventSlice(slice: PreparedEventSlice, options: RetriggerOptions): Promise<unknown>;
+  beginScrubBus(): number;
+  stopScrubSlice(): void;
   endScrubBus(): void;
 }
 

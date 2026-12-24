@@ -1,10 +1,13 @@
 import { isValidStartCycle, timelinePosition, type PlaybackPosition } from '../domain/playback';
 import {
+  RETRIGGER_MAX_EVENTS,
+  RETRIGGER_MAX_TAIL_SECONDS,
+  selectLatestEventAt,
+} from '../domain/retrigger';
+import {
   clampScrubCycle,
   SCRUB_GRAB_LOOKBEHIND_CYCLES,
   SCRUB_LEAD_SECONDS,
-  SCRUB_MAX_PREVIEW_SECONDS,
-  SCRUB_MAX_RELEASE_SECONDS,
   SCRUB_MIN_TRIGGER_INTERVAL_MS,
   scrubDirection,
   selectGrabOnset,
@@ -15,9 +18,11 @@ import { trackPlaybackPlanSignature, type TrackPlaybackPlan } from '../domain/tr
 import { errorMessage } from '../utils/errors';
 import type {
   PatternClip,
+  PatternEvent,
   PlayOptions,
   PlayResult,
   PlayTrackOptions,
+  PreparedEventSlice,
   ScrubEvent,
   StrudelRuntime,
 } from './types';
@@ -54,6 +59,7 @@ interface ScrubState {
   ready: boolean;
   prepared: PreparedTrack | null;
   lastTriggerAt: number;
+  sliceToken: number;
 }
 
 type PreparedResult =
@@ -158,6 +164,7 @@ export class AudioEngine {
       ready: false,
       prepared: null,
       lastTriggerAt: Number.NEGATIVE_INFINITY,
+      sliceToken: 0,
     };
     this.scrub = scrub;
     return this.performBeginScrub(scrub, plan, signature);
@@ -178,30 +185,16 @@ export class AudioEngine {
     if (direction === 0) {
       return;
     }
-    const prepared = scrub.prepared;
-    let events: ScrubEvent[];
-    try {
-      const basePattern = this.basePatternFor(prepared, this.strudel);
-      events = this.strudel.queryScrubEvents(
-        basePattern,
-        Math.min(previous, next),
-        Math.max(previous, next),
-        cpmToCps(prepared.cpm),
-      );
-    } catch (error) {
-      console.warn('Nie udało się odczytać zdarzeń do scrubu', error);
-      return;
-    }
-    const selected = selectScrubOnset(events, previous, next, direction);
-    if (!selected) {
-      return;
-    }
     const now = this.now();
     if (now - scrub.lastTriggerAt < SCRUB_MIN_TRIGGER_INTERVAL_MS) {
       return;
     }
-    scrub.lastTriggerAt = now;
-    this.playScrubEvent(selected, prepared);
+    const requestToken = ++scrub.sliceToken;
+    void this.performScrubMove(scrub, scrub.prepared, previous, next, direction, requestToken).catch(
+      (error) => {
+        console.warn('Nie udało się odegrać wycinka scrub', error);
+      },
+    );
   }
 
   endScrub(): void {
@@ -355,7 +348,14 @@ export class AudioEngine {
       }
 
       const prepared = preparedResult.prepared;
-      const pattern = strudel.timelinePattern(prepared.clips, prepared.totalLength, startCycle);
+      const catchUp = await this.prepareCatchUp(prepared, startCycle, () => token !== this.playToken);
+      if (token !== this.playToken) {
+        return { ok: true };
+      }
+      const pattern =
+        catchUp.length > 0
+          ? strudel.timelinePattern(prepared.clips, prepared.totalLength, startCycle, catchUp)
+          : strudel.timelinePattern(prepared.clips, prepared.totalLength, startCycle);
       await strudel.playPattern(pattern);
       if (token !== this.playToken) {
         this.hush();
@@ -390,11 +390,23 @@ export class AudioEngine {
     this.lastEvalError = null;
     this.hush();
     try {
-      const pattern = strudel.timelinePattern(
-        session.prepared.clips,
-        session.prepared.totalLength,
-        cycle,
-      );
+      const catchUp = await this.prepareCatchUp(session.prepared, cycle, () => token !== this.playToken);
+      if (token !== this.playToken) {
+        return { ok: true };
+      }
+      const pattern =
+        catchUp.length > 0
+          ? strudel.timelinePattern(
+              session.prepared.clips,
+              session.prepared.totalLength,
+              cycle,
+              catchUp,
+            )
+          : strudel.timelinePattern(
+              session.prepared.clips,
+              session.prepared.totalLength,
+              cycle,
+            );
       await strudel.playPattern(pattern);
       if (token !== this.playToken) {
         this.hush();
@@ -472,7 +484,7 @@ export class AudioEngine {
       this.scrub = null;
       return { ok: false, error: errorMessage(error) };
     }
-    this.triggerGrab(scrub);
+    await this.triggerScrubGrab(scrub);
     return { ok: true };
   }
 
@@ -530,47 +542,337 @@ export class AudioEngine {
     return prepared.basePattern;
   }
 
-  private triggerGrab(scrub: ScrubState): void {
+  private async prepareCatchUp(
+    prepared: PreparedTrack,
+    cycle: number,
+    isCancelled: () => boolean,
+  ): Promise<PreparedEventSlice[]> {
+    if (!Number.isInteger(cycle) || cycle <= 0) {
+      return [];
+    }
+    const strudel = this.strudel;
+    if (!strudel) {
+      return [];
+    }
+    let events: PatternEvent[];
+    try {
+      const basePattern = this.basePatternFor(prepared, strudel);
+      const cps = cpmToCps(prepared.cpm);
+      const lookbackCycles = Math.ceil(RETRIGGER_MAX_TAIL_SECONDS * cps);
+      events = strudel.queryEvents(
+        basePattern,
+        Math.max(0, cycle - lookbackCycles),
+        cycle,
+        cps,
+      );
+    } catch (error) {
+      console.warn('Nie udało się odczytać zdarzeń do dogrania', error);
+      return [];
+    }
+    const cps = cpmToCps(prepared.cpm);
+    const candidates = events
+      .filter(
+        (event) =>
+          Number.isFinite(event.at) &&
+          Number.isFinite(event.durationCycles) &&
+          event.durationCycles > 0 &&
+          event.at < cycle - 1e-9,
+      )
+      .sort((left, right) => left.at - right.at);
+    const slices: PreparedEventSlice[] = [];
+    for (const event of candidates) {
+      if (isCancelled()) {
+        return [];
+      }
+      let slice: PreparedEventSlice | null;
+      try {
+        slice = await strudel.prepareEventSlice(event, {
+          cps,
+          atCycle: cycle,
+          drySends: false,
+        });
+      } catch (error) {
+        console.warn('Nie udało się przygotować zdarzenia do dogrania', error);
+        continue;
+      }
+      if (isCancelled()) {
+        return [];
+      }
+      if (!slice || slice.audibleEndCycles <= cycle + 1e-9) {
+        continue;
+      }
+      slices.push(slice);
+      if (slices.length >= RETRIGGER_MAX_EVENTS) {
+        console.warn('Ograniczono liczbę zdarzeń dogrywanych przy starcie lub seeku.');
+        break;
+      }
+    }
+    return slices;
+  }
+
+  private async performScrubMove(
+    scrub: ScrubState,
+    prepared: PreparedTrack,
+    previous: number,
+    next: number,
+    direction: -1 | 1,
+    requestToken: number,
+  ): Promise<void> {
+    const strudel = this.strudel;
+    if (!strudel || !this.isScrubRequestCurrent(scrub, requestToken)) {
+      return;
+    }
+    const cps = cpmToCps(prepared.cpm);
+    let selected: { event: PatternEvent; position: number; slice: PreparedEventSlice } | null;
+    try {
+      const basePattern = this.basePatternFor(prepared, strudel);
+      const active = this.findActiveScrubEvent(strudel, basePattern, next, cps);
+      if (active) {
+        selected = await this.prepareScrubCandidate(
+          strudel,
+          active,
+          next,
+          cps,
+          scrub,
+          requestToken,
+        );
+      } else {
+        selected = await this.findTailScrubSlice(
+          strudel,
+          basePattern,
+          next,
+          cps,
+          scrub,
+          requestToken,
+        );
+        if (!selected) {
+          const onsetEvent = this.findCrossedScrubOnset(
+            strudel,
+            basePattern,
+            previous,
+            next,
+            direction,
+            cps,
+          );
+          if (onsetEvent) {
+            selected = await this.prepareScrubCandidate(
+              strudel,
+              onsetEvent,
+              onsetEvent.at,
+              cps,
+              scrub,
+              requestToken,
+            );
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('Nie udało się odczytać zdarzeń do scrubu', error);
+      return;
+    }
+    if (!this.isScrubRequestCurrent(scrub, requestToken) || !this.strudel) {
+      return;
+    }
+    if (!selected) {
+      try {
+        strudel.stopScrubSlice();
+      } catch (error) {
+        console.warn('Nie udało się wyciszyć wycinka scrub', error);
+      }
+      return;
+    }
+    scrub.lastTriggerAt = this.now();
+    this.emitScrubSlice(selected.slice, cps, selected.position);
+  }
+
+  private async triggerScrubGrab(scrub: ScrubState): Promise<void> {
     const prepared = scrub.prepared;
     const strudel = this.strudel;
     if (!prepared || !strudel) {
       return;
     }
-    let events: ScrubEvent[];
+    const cps = cpmToCps(prepared.cpm);
+    const requestToken = ++scrub.sliceToken;
     try {
       const basePattern = this.basePatternFor(prepared, strudel);
-      events = strudel.queryScrubEvents(
-        basePattern,
-        Math.max(0, scrub.cursor - SCRUB_GRAB_LOOKBEHIND_CYCLES),
-        scrub.cursor,
-        cpmToCps(prepared.cpm),
-      );
+      let selected: { event: PatternEvent; position: number; slice: PreparedEventSlice } | null = null;
+      const active = this.findActiveScrubEvent(strudel, basePattern, scrub.cursor, cps);
+      if (active) {
+        selected = await this.prepareScrubCandidate(
+          strudel,
+          active,
+          scrub.cursor,
+          cps,
+          scrub,
+          requestToken,
+        );
+      }
+      if (!selected) {
+        selected = await this.findTailScrubSlice(
+          strudel,
+          basePattern,
+          scrub.cursor,
+          cps,
+          scrub,
+          requestToken,
+        );
+      }
+      if (!selected) {
+        const events = strudel.queryScrubEvents(
+          basePattern,
+          Math.max(0, scrub.cursor - SCRUB_GRAB_LOOKBEHIND_CYCLES),
+          scrub.cursor,
+          cps,
+        );
+        const onset = selectGrabOnset(events, scrub.cursor, SCRUB_GRAB_LOOKBEHIND_CYCLES);
+        if (onset) {
+          selected = await this.prepareScrubCandidate(
+            strudel,
+            onset,
+            onset.at,
+            cps,
+            scrub,
+            requestToken,
+          );
+        }
+      }
+      if (!selected || !this.isScrubRequestCurrent(scrub, requestToken) || !this.strudel) {
+        return;
+      }
+      scrub.lastTriggerAt = this.now();
+      this.emitScrubSlice(selected.slice, cps, selected.position);
     } catch (error) {
-      console.warn('Nie udało się odczytać zaczepienia scrubu', error);
-      return;
+      console.warn('Nie udało się odegrać zaczepienia scrub', error);
     }
-    const selected = selectGrabOnset(events, scrub.cursor, SCRUB_GRAB_LOOKBEHIND_CYCLES);
-    if (!selected) {
-      return;
-    }
-    scrub.lastTriggerAt = this.now();
-    this.playScrubEvent(selected, prepared);
   }
 
-  private playScrubEvent(event: ScrubEvent, prepared: PreparedTrack): void {
+  private findActiveScrubEvent(
+    strudel: StrudelRuntime,
+    basePattern: unknown,
+    target: number,
+    cps: number,
+  ): PatternEvent | null {
+    const events = strudel.queryEvents(basePattern, target, target, cps);
+    const wrapped = events.map((event) => ({
+      event,
+      onset: event.at,
+      gateEnd: event.at + event.durationCycles,
+      audibleEnd: event.at + event.durationCycles,
+    }));
+    const selected = selectLatestEventAt(wrapped, target);
+    return selected?.event ?? null;
+  }
+
+  private findCrossedScrubOnset(
+    strudel: StrudelRuntime,
+    basePattern: unknown,
+    previous: number,
+    next: number,
+    direction: -1 | 1,
+    cps: number,
+  ): ScrubEvent | null {
+    const events = strudel.queryScrubEvents(
+      basePattern,
+      Math.min(previous, next),
+      Math.max(previous, next),
+      cps,
+    );
+    return selectScrubOnset(events, previous, next, direction);
+  }
+
+  private async findTailScrubSlice(
+    strudel: StrudelRuntime,
+    basePattern: unknown,
+    target: number,
+    cps: number,
+    scrub: ScrubState,
+    requestToken: number,
+  ): Promise<{ event: PatternEvent; position: number; slice: PreparedEventSlice } | null> {
+    const lookbackCycles = Math.ceil(RETRIGGER_MAX_TAIL_SECONDS * cps);
+    const from = Math.max(0, target - lookbackCycles);
+    const events = strudel.queryEvents(basePattern, from, target, cps);
+    const candidates = events
+      .filter(
+        (event) =>
+          Number.isFinite(event.at) &&
+          event.at < target - 1e-9 &&
+          event.at + event.durationCycles <= target + 1e-9,
+      )
+      .sort((left, right) => right.at - left.at)
+      .slice(0, 12);
+    for (const event of candidates) {
+      if (!this.isScrubRequestCurrent(scrub, requestToken)) {
+        return null;
+      }
+      let slice: PreparedEventSlice | null;
+      try {
+        slice = await strudel.prepareEventSlice(event, {
+          cps,
+          atCycle: target,
+          drySends: true,
+        });
+      } catch (error) {
+        console.warn('Nie udało się przygotować ogona do scrubu', error);
+        continue;
+      }
+      if (!this.isScrubRequestCurrent(scrub, requestToken)) {
+        return null;
+      }
+      if (slice && slice.audibleEndCycles > target + 1e-9) {
+        return { event, position: target, slice };
+      }
+    }
+    return null;
+  }
+
+  private async prepareScrubCandidate(
+    strudel: StrudelRuntime,
+    event: PatternEvent,
+    atCycle: number,
+    cps: number,
+    scrub: ScrubState,
+    requestToken: number,
+  ): Promise<{ event: PatternEvent; position: number; slice: PreparedEventSlice } | null> {
+    let slice: PreparedEventSlice | null;
+    try {
+      slice = await strudel.prepareEventSlice(event, {
+        cps,
+        atCycle,
+        drySends: true,
+      });
+    } catch (error) {
+      console.warn('Nie udało się przygotować wycinka scrub', error);
+      return null;
+    }
+    if (!slice || !this.isScrubRequestCurrent(scrub, requestToken)) {
+      return null;
+    }
+    return { event, position: atCycle, slice };
+  }
+
+  private isScrubRequestCurrent(scrub: ScrubState, requestToken: number): boolean {
+    return this.scrub === scrub && scrub.sliceToken === requestToken;
+  }
+
+  private emitScrubSlice(slice: PreparedEventSlice, cps: number, atCycle: number): void {
     const strudel = this.strudel;
     if (!strudel) {
       return;
     }
-    const options = {
-      cps: cpmToCps(prepared.cpm),
-      maxDurationSeconds: SCRUB_MAX_PREVIEW_SECONDS,
-      releaseSeconds: SCRUB_MAX_RELEASE_SECONDS,
-      leadSeconds: SCRUB_LEAD_SECONDS,
-    };
-    void Promise.resolve(strudel.playScrubEvent(event, options)).catch((error) => {
+    try {
+      void Promise.resolve(
+        strudel.playEventSlice(slice, {
+          cps,
+          atCycle,
+          leadSeconds: SCRUB_LEAD_SECONDS,
+          drySends: true,
+        }),
+      ).catch((error) => {
+        console.warn('Nie udało się odegrać wycinka scrub', error);
+      });
+    } catch (error) {
       console.warn('Nie udało się odegrać wycinka scrub', error);
-    });
+    }
   }
 
   private invalidStartMessage(totalLength: number): string {
