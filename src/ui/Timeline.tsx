@@ -12,6 +12,7 @@ import {
   normalizeCycle,
   type PlaybackPosition,
 } from '../domain/playback';
+import type { BufferRenderRange } from '../domain/bufferPlayback';
 import { clampScrubCycle, SCRUB_DRAG_THRESHOLD_PX } from '../domain/scrub';
 import type { TrackDraft } from './trackDraft';
 import { usePlayhead } from './usePlayhead';
@@ -64,6 +65,7 @@ interface TimelineProps {
   onScrubMove?: (cycle: number) => void;
   onScrubEnd?: (cycle: number) => void;
   onScrubCancel?: () => void;
+  bufferRange?: BufferRenderRange | null;
 }
 
 export function Timeline({
@@ -81,6 +83,7 @@ export function Timeline({
   onScrubMove,
   onScrubEnd,
   onScrubCancel,
+  bufferRange = null,
 }: TimelineProps) {
   const dragRef = useRef<DragState | null>(null);
   const scrubGestureRef = useRef<ScrubGesture | null>(null);
@@ -561,6 +564,17 @@ export function Timeline({
           onPointerCancel={handleCanvasPointerCancel}
           onLostPointerCapture={handleLostPointerCapture}
         >
+          {bufferRange && (
+            <div
+              className="timeline-buffer-range"
+              style={{
+                left: bufferRange.fromCycle * TIMELINE_PX_PER_CYCLE,
+                width: Math.max(0, bufferRange.toCycle - bufferRange.fromCycle) * TIMELINE_PX_PER_CYCLE,
+                height: RULER_HEIGHT + lanes * LANE_HEIGHT,
+              }}
+              aria-hidden="true"
+            />
+          )}
           <div
             className="timeline-ruler"
             style={{ height: RULER_HEIGHT }}

@@ -1,4 +1,9 @@
 import type { OrbitEffectProfile } from '../domain/effectTail';
+import type {
+  BufferPlaybackAnchor,
+  BufferRenderRange,
+  BufferTransform,
+} from '../domain/bufferPlayback';
 
 export interface StrudelInitOptions {
   onEvalError?: (error: unknown) => void;
@@ -56,6 +61,34 @@ export interface PreparedEffectTail {
   profile: OrbitEffectProfile;
 }
 
+
+export interface BufferRenderOptions {
+  cps: number;
+  fromCycle: number;
+  toCycle: number;
+  isCancelled?: () => boolean;
+}
+
+export interface RenderedTimelineBuffer {
+  buffer: AudioBuffer;
+  sampleRate: number;
+  range: BufferRenderRange;
+  cps: number;
+  sourceSeconds: number;
+  peak: number;
+  renderMs: number;
+}
+
+export interface BufferPlaybackOptions {
+  startCycle: number;
+  transform: BufferTransform;
+}
+
+export interface BufferPlaybackConfig {
+  range?: BufferRenderRange;
+  transform: BufferTransform;
+}
+
 export interface StrudelRuntime {
   initAudioOnFirstClick(): Promise<unknown>;
   initStrudel(options?: StrudelInitOptions): Promise<unknown>;
@@ -94,6 +127,19 @@ export interface StrudelRuntime {
   ): Promise<PreparedEffectTail[]>;
   resetOrbitEffects(profiles?: readonly OrbitEffectProfile[]): void;
   stopEffectTails(): void;
+  renderTimelineBuffer(
+    pattern: unknown,
+    options: BufferRenderOptions,
+  ): Promise<RenderedTimelineBuffer | null>;
+  startBufferPlayback(
+    buffer: RenderedTimelineBuffer,
+    options: BufferPlaybackOptions,
+  ): Promise<unknown>;
+  updateBufferPlayback(transform: BufferTransform): void;
+  seekBufferPlayback(cycle: number): void;
+  stopBufferPlayback(): void;
+  getBufferPlaybackPosition(): BufferPlaybackAnchor | null;
+  bufferSampleRate(): number;
   beginScrubBus(): number;
   stopScrubSlice(): void;
   endScrubBus(): void;
@@ -107,4 +153,5 @@ export interface PlayOptions {
 
 export interface PlayTrackOptions {
   startCycle?: number;
+  buffer?: BufferPlaybackConfig;
 }

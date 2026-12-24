@@ -1,4 +1,5 @@
 import type { PlaybackPosition } from '../domain/playback';
+import { bufferTransformSummary } from './bufferUi';
 import type { PlayingState, ScrubUiState } from './types';
 import { usePlayhead } from './usePlayhead';
 
@@ -6,6 +7,7 @@ interface PlayerBarProps {
   playing: PlayingState | null;
   scrub: ScrubUiState | null;
   busy: boolean;
+  busyLabel?: string | null;
   error: string | null;
   getTrackPosition: () => PlaybackPosition | null;
   onStop: () => void;
@@ -15,6 +17,7 @@ export function PlayerBar({
   playing,
   scrub,
   busy,
+  busyLabel,
   error,
   getTrackPosition,
   onStop,
@@ -58,11 +61,16 @@ export function PlayerBar({
               </>
             )
           ) : busy ? (
-            'Uruchamianie...'
+            busyLabel || 'Uruchamianie...'
           ) : playing ? (
             <>
               Gra: <strong>{playing.name}</strong>
               {playing.kind === 'track' && <span className="badge">track</span>}
+              {trackInfo?.buffer && (
+                <span className="badge buffer-badge" title="Odsłuch z wyrenderowanego bufora">
+                  bufor · {bufferTransformSummary(trackInfo.buffer.transform)}
+                </span>
+              )}
               {trackInfo && cycle !== undefined && (
                 <span
                   className="player-position"

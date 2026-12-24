@@ -14,6 +14,8 @@ const engineMocks = vi.hoisted(() => ({
   endScrub: vi.fn(),
   getTrackPosition: vi.fn(),
   stop: vi.fn(),
+  updateTrackTransform: vi.fn(),
+  clearBufferCache: vi.fn(),
 }));
 
 interface FakeRemembered {
@@ -38,6 +40,8 @@ vi.mock('./audio/engine', () => ({
     endScrub = engineMocks.endScrub;
     getTrackPosition = engineMocks.getTrackPosition;
     stop = engineMocks.stop;
+    updateTrackTransform = engineMocks.updateTrackTransform;
+    clearBufferCache = engineMocks.clearBufferCache;
   },
 }));
 
@@ -105,6 +109,8 @@ beforeEach(() => {
   engineMocks.getTrackPosition.mockReset();
   engineMocks.getTrackPosition.mockReturnValue(null);
   engineMocks.stop.mockReset();
+  engineMocks.updateTrackTransform.mockReset();
+  engineMocks.clearBufferCache.mockReset();
   vi.spyOn(window, 'confirm').mockReturnValue(true);
 });
 
@@ -885,5 +891,129 @@ describe('App', () => {
     fireEvent.pointerUp(canvas, { pointerId: 5, button: 0, clientX: 100 });
     expect(engineMocks.seekTrack).not.toHaveBeenCalled();
     expect(engineMocks.stop).toHaveBeenCalled();
+  });
+
+  it('włącza odsłuch z bufora dla całego tracka i pokazuje tryb w PlayerBar', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await screen.findByRole('region', { name: 'Timeline' });
+    await user.click(screen.getByText(/Odsłuch z bufora/));
+    await user.click(screen.getByLabelText('Odsłuch z wyrenderowanego bufora'));
+    await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
+
+    await waitFor(() =>
+      expect(engineMocks.playTrack).toHaveBeenCalledWith(expect.anything(), {
+        startCycle: 0,
+        buffer: {
+          range: { fromCycle: 0, toCycle: 4 },
+          transform: { mode: 'tape', rate: 1, reverse: false, grainMs: 60, density: 4 },
+        },
+      }),
+    );
+    expect(await screen.findByText(/bufor · taśma 1× w przód/)).toBeInTheDocument();
+  });
+
+  it('waliduje wycinek bufora, przycina start do zakresu i rysuje zakres na timeline', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await screen.findByRole('region', { name: 'Timeline' });
+    await user.click(screen.getByText(/Odsłuch z bufora/));
+    await user.click(screen.getByLabelText('Odsłuch z wyrenderowanego bufora'));
+    await user.selectOptions(screen.getByLabelText('Zakres bufora'), 'excerpt');
+    const fromInput = screen.getByLabelText('Od cyklu');
+    const toInput = screen.getByLabelText('Do cyklu (na wyłączność)');
+    await user.clear(fromInput);
+    await user.type(fromInput, '2');
+    await user.clear(toInput);
+    await user.type(toInput, '3');
+
+    await waitFor(() => expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('2'));
+    expect(document.querySelector('.timeline-buffer-range')).not.toBeNull();
+
+    await user.clear(toInput);
+    await user.type(toInput, '1');
+    expect(screen.getByRole('alert')).toHaveTextContent('Zakres bufora musi spełniać');
+    expect(screen.getByRole('button', { name: '▶ Zagraj' })).toBeDisabled();
+    expect(engineMocks.playTrack).not.toHaveBeenCalled();
+
+    await user.clear(toInput);
+    await user.type(toInput, '4');
+    await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
+    await waitFor(() =>
+      expect(engineMocks.playTrack).toHaveBeenCalledWith(expect.anything(), {
+        startCycle: 2,
+        buffer: {
+          range: { fromCycle: 2, toCycle: 4 },
+          transform: { mode: 'tape', rate: 1, reverse: false, grainMs: 60, density: 4 },
+        },
+      }),
+    );
+
+    engineMocks.stop.mockClear();
+    engineMocks.updateTrackTransform.mockClear();
+    await user.selectOptions(screen.getByLabelText('Tryb'), 'stretch');
+    expect(engineMocks.updateTrackTransform).toHaveBeenCalledWith({
+      mode: 'stretch',
+      rate: 1,
+      reverse: false,
+      grainMs: 60,
+      density: 4,
+    });
+    expect(engineMocks.stop).not.toHaveBeenCalled();
+    expect(await screen.findByText(/bufor · time-stretch 1× w przód/)).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Tryb'), 'granular');
+    expect(engineMocks.updateTrackTransform).toHaveBeenLastCalledWith({
+      mode: 'granular',
+      rate: 1,
+      reverse: false,
+      grainMs: 60,
+      density: 4,
+    });
+    expect(screen.getByLabelText(/Ziarno:/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Gęstość/)).toBeInTheDocument();
+
+    engineMocks.clearBufferCache.mockClear();
+    await user.selectOptions(screen.getByLabelText('Zakres bufora'), 'whole');
+    expect(engineMocks.stop).toHaveBeenCalled();
+    expect(engineMocks.clearBufferCache).toHaveBeenCalled();
+  });
+
+  it('pokazuje etykietę renderowania bufora i obsługuje błąd renderu', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    let finishPlay: (result: { ok: boolean; error?: string }) => void = () => {};
+    engineMocks.playTrack.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishPlay = resolve;
+        }),
+    );
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await screen.findByRole('region', { name: 'Timeline' });
+    await user.click(screen.getByText(/Odsłuch z bufora/));
+    await user.click(screen.getByLabelText('Odsłuch z wyrenderowanego bufora'));
+    await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
+
+    expect(await screen.findByText('Renderuję bufor...')).toBeInTheDocument();
+    finishPlay({ ok: false, error: 'Nie udało się wyrenderować bufora timeline\u2019u.' });
+    await waitFor(() =>
+      expect(screen.getByText(/Błąd odtwarzania: Nie udało się wyrenderować bufora/)).toBeInTheDocument(),
+    );
+    expect(screen.getByText('Nic nie gra')).toBeInTheDocument();
   });
 });

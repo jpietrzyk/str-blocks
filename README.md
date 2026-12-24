@@ -113,6 +113,15 @@ sections:
 - Podczas przeciągania track jest wyciszany, a ruchy trafiają do osobnej magistrali scratch. Po zwolnieniu gestu grający track wznawia odtwarzanie od zaokrąglonego cyklu, a zatrzymany track tylko ustawia nowy cel startu. `Esc`, `pointercancel` i utrata capture anulują gest; grający track wraca wtedy do pozycji sprzed przeciągania.
 - Pierwszy scrub tracka, którego bloki nie były jeszcze skompilowane, może chwilę potrwać — pasek odtwarzacza pokazuje wtedy **Przygotowuję odsłuch...**. Pierwsze użycie niezaładowanego sampla może zostać pominięte lub uruchomić się po jego wczytaniu, jeśli kursor nadal jest nad właściwym wycinkiem.
 
+### Odsłuch z bufora: taśma, time-stretch, granulacja i odtwarzanie wstecz
+
+- W edytorze tracka można włączyć **Odsłuch z wyrenderowanego bufora** (panel „Odsłuch z bufora”). Zakres to cały track albo wycinek cykli `od`/`do` (całkowite, `do` na wyłączność); maksymalna długość bufora to 120 s. Błąd zakresu blokuje **▶ Zagraj** i pokazuje komunikat w panelu.
+- Pierwsze **▶ Zagraj** w tym trybie renderuje offline pełny miks (źródła, per-note `FX`, orbitalne `delay`/`reverb` i naturalne ogony) w izolowanym `OfflineAudioContext` przez te same ścieżki `superdough`, z pre-rollem do 16 s i ogonem do 16 s. Ogon jest zwijany modulo długość wycinka, więc pętla ma dokładnie długość zakresu i zachowuje wybrzmienie; ogon dłuższy niż 16 s jest wycinany z fade-outem, a przy `from > 0` pre-roll służy tylko poprawnemu wejściu w pierwszy przebieg. Szczyt bufora jest normalizowany do 0,98, jeśli przekracza jedynkę.
+- Kolejne Play i seek korzystają z gotowego bufora (cache ograniczony liczbą wpisów i pamięcią, unieważniany przy zmianie planu/CPM/zakresu/workspace'u). W trybie bufora nie działa żywy scheduler, catch-up ani rekonstrukcja historii ogonów — pozycja jest kursorem w buforze, więc seek w przód i w tył jest natychmiastowy i nie odpytuje patternu. Zmiana samej prędkości, kierunku, trybu, ziarna lub gęstości działa w trakcie gry bez ponownego renderu; zmiana zakresu/„cały track kontra wycinek” zatrzymuje odtwarzanie i wymaga kolejnego Play.
+- Tryby przekształceń: **Taśma (varispeed)** zmienia tempo i wysokość razem (`0,25–2×`), **Time-stretch** zachowuje wysokość przez WSOLA (ziarno 60 ms, nakładanie 4, korelacja ±10 ms; `0,5–2×`), a **Granulacja** buduje dźwięk z ziaren OLA (ziarno 20–120 ms, gęstość/nakładanie 2–8, deterministyczny rozrzut pozycji). **Wstecz** czyta bufor i ziarna w odwrotnym kierunku, więc przy pętli ogon i początek wycinka są odtwarzane w odwrotnej kolejności.
+- W trybie bufora **Start / szukaj** i seek na timeline są przycinane do zakresu, a wycinek jest zaznaczony na timeline. `PlayerBar` pokazuje badge `bufor` z trybem, prędkością i kierunkiem oraz etykietę **Renderuję bufor...** podczas pierwszego renderu. Błąd renderu/workletu kończy się komunikatem i brakiem dźwięku — wystarczy wyłączyć tryb bufora, żeby wrócić do live.
+- Scrub nadal korzysta z suchych wycinków zdarzeń z żywego patternu. Rozpoczęcie scrubu w trakcie gry z bufora zatrzymuje głos bufora, a po zakończeniu/anulowaniu gestu przywraca odtwarzanie z tego samego bufora. Ustawienia bufora są ulotne: nie trafiają do `.track.yaml` ani workspace'u i znikają po zmianie tracka/odświeżeniu.
+
 ## Stack
 
 - React + Vite + TypeScript
@@ -129,7 +138,7 @@ Przy starcie silnik rejestruje syntezatory, brzmienia ZZFX, instrumenty General 
 ## Ograniczenia MVP
 
 - Tylko Chromium (brak fallbacku dla Firefoksa/Safari).
-- Brak automatycznego przewijania timeline'u za playheadem, tape-style varispeed/time-stretch oraz dokładnej fazy modulacji syntezatorów przy retriggerze. Scrub pozostaje suchy i nie rekonstruuje pamięci ogonów delay/reverb. Brak overrides per blok/sekcja (gain, mute/solo, efekty), miksera i eksportu audio. Pozycje klipów są całkowitoliczbowe (bez ułamkowych przesunięć i swingu).
+- Brak automatycznego przewijania timeline'u za playheadem oraz dokładnej fazy modulacji syntezatorów przy retriggerze. Scrub pozostaje suchy i nie rekonstruuje pamięci ogonów delay/reverb; nie używa też renderu buforowego (brak tape-style scratchu). Odsłuch z bufora jest ograniczony do 120 s, a time-stretch/granulacja są eksperymentalne jakościowo i nie służą do eksportu. Brak overrides per blok/sekcja (gain, mute/solo, efekty), miksera i eksportu audio. Pozycje klipów są całkowitoliczbowe (bez ułamkowych przesunięć i swingu).
 - Brak automatycznej propagacji zmiany `id`/usunięcia bloku do tracków — wiszące referencje są pokazywane jako brakujące bloki.
 - Domyślne brzmienia i sample wymagają internetu (soundfonty `gm_*` dociągają pliki przy pierwszym użyciu); pełny offline nie jest jeszcze obsługiwany.
 - Brak integracji z Gitem w UI — pliki commitujesz sam.

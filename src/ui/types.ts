@@ -1,11 +1,22 @@
 export type PlaySource = 'list' | 'editor' | 'track-list' | 'track-editor';
 
+import type {
+  BufferRenderRange,
+  BufferTransform,
+} from '../domain/bufferPlayback';
+
+export interface TrackBufferPlaybackInfo {
+  range: BufferRenderRange;
+  transform: BufferTransform;
+}
+
 export interface TrackPlaybackInfo {
   totalLength: number;
   planSignature: string;
   startCycle: number;
   sessionId: number;
   draftIdentity?: number;
+  buffer?: TrackBufferPlaybackInfo;
 }
 
 export interface PlayingState {

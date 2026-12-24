@@ -1060,3 +1060,72 @@ code,
     grid-template-columns: 1fr;
   }
 }
+
+.timeline-buffer-range {
+  position: absolute;
+  top: 0;
+  pointer-events: none;
+  background: rgba(89, 214, 192, 0.08);
+  border-left: 1px solid rgba(89, 214, 192, 0.45);
+  border-right: 1px solid rgba(89, 214, 192, 0.45);
+  z-index: 1;
+}
+
+.buffer-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  padding: 8px 12px;
+}
+
+.buffer-panel > summary {
+  cursor: pointer;
+  color: var(--accent-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.buffer-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.buffer-toggle,
+.buffer-direction {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.buffer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.buffer-row .field {
+  min-width: 140px;
+}
+
+.buffer-transform-row .buffer-rate-field {
+  flex: 1 1 180px;
+}
+
+.buffer-rate-field input[type='range'] {
+  width: 100%;
+}
+
+.buffer-hint {
+  margin: 0;
+}
+
+.buffer-badge {
+  color: var(--accent-2);
+  border-color: rgba(89, 214, 192, 0.35);
+  background: rgba(89, 214, 192, 0.1);
+}
