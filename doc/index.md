@@ -18,3 +18,4 @@ Pomysły i rozkminy
 - `doc/plans/06-retrigger-long-events.md` - retrigger długich zdarzeń i ogonów od środka oraz pełne odtwarzanie wycinka od dowolnego sample wewnątrz zdarzenia
 - `doc/plans/07-orbit-effect-tail-history.md` - rekonstrukcja historii ogonów delay/reverb orbity po całkowitym wygaśnięciu źródła
 - `doc/plans/08-offline-buffer-transforms.md` - render offline timeline'u i wycinków do bufora oraz odsłuch z varispeed, time-stretch, granulacją i odtwarzaniem wstecz
+- `doc/plans/09-positions-overrides-mixer-export.md` - ułamkowe pozycje i offsety w tracku, overrides per klip/blok, mikser z masterem oraz eksport pełnego miksu do WAV
