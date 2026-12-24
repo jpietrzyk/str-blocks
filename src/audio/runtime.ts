@@ -5,11 +5,15 @@ import * as tonal from '@strudel/tonal';
 import * as webaudio from '@strudel/webaudio';
 import {
   aliasBank,
+  getAudioContext,
+  getSuperdoughAudioController,
   initAudioOnFirstClick,
   registerSynthSounds,
   registerZZFXSounds,
   samples,
+  superdough,
   webaudioRepl,
+  type AudioOrbitLike,
   type StrudelRepl,
 } from '@strudel/webaudio';
 import { transpiler } from '@strudel/transpiler';
@@ -25,13 +29,32 @@ import {
   setTime,
   silence,
   stack,
+  type HapLike,
 } from '@strudel/core';
+import { SCRUB_BUS_FADE_MS } from '../domain/scrub';
 import { prebakeSounds } from './prebake';
-import type { PatternClip, StrudelInitOptions, StrudelRuntime } from './types';
+import type {
+  PatternClip,
+  ScrubEvent,
+  ScrubPlayOptions,
+  StrudelInitOptions,
+  StrudelRuntime,
+} from './types';
 
 let repl: StrudelRepl | null = null;
 let initDone: Promise<unknown> | null = null;
 let configured = false;
+
+interface ScratchBus {
+  orbitNumber: number;
+  orbit: AudioOrbitLike;
+  gain: GainNode;
+}
+
+let scratchBus: ScratchBus | null = null;
+let nextScrubOrbit = 100000;
+const SCRUB_QUERY_PAD = 1e-6;
+const SCRUB_QUERY_TOLERANCE = 1e-9;
 
 function requireRepl(): StrudelRepl {
   if (!repl) {
@@ -83,6 +106,155 @@ function timelinePatternGlobal(clips: PatternClip[], totalLength: number, startC
 
 function playPatternGlobal(pattern: unknown): Promise<unknown> {
   return requireRepl().setPattern(pattern, true);
+}
+
+interface QueryablePattern {
+  queryArc(begin: number, end: number, options?: Record<string, unknown>): HapLike[];
+}
+
+function queryScrubEventsGlobal(
+  pattern: unknown,
+  fromCycle: number,
+  toCycle: number,
+  cps: number,
+): ScrubEvent[] {
+  if (
+    !Number.isFinite(fromCycle) ||
+    !Number.isFinite(toCycle) ||
+    !Number.isFinite(cps) ||
+    cps <= 0 ||
+    toCycle < fromCycle
+  ) {
+    return [];
+  }
+  const queryable = pattern as Partial<QueryablePattern> | null;
+  if (!queryable || typeof queryable.queryArc !== 'function') {
+    return [];
+  }
+  const haps = queryable.queryArc(fromCycle, toCycle + SCRUB_QUERY_PAD, { _cps: cps });
+  const events: ScrubEvent[] = [];
+  for (const hap of haps) {
+    if (!hap.hasOnset()) {
+      continue;
+    }
+    const at = Number(hap.whole.begin.valueOf());
+    const end = Number(hap.whole.end.valueOf());
+    if (
+      !Number.isFinite(at) ||
+      at < fromCycle - SCRUB_QUERY_TOLERANCE ||
+      at > toCycle + SCRUB_QUERY_TOLERANCE
+    ) {
+      continue;
+    }
+    const durationCycles = Number.isFinite(end) && end > at ? end - at : Number(hap.duration) || 0;
+    events.push({ at, durationCycles, handle: hap });
+  }
+  events.sort((left, right) => left.at - right.at);
+  return events;
+}
+
+function beginScrubBusGlobal(): void {
+  const context = getAudioContext();
+  if (context.state === 'suspended') {
+    void context.resume().catch((error) => {
+      console.warn('Nie udało się wznowić kontekstu audio dla scrubu', error);
+    });
+  }
+  const controller = getSuperdoughAudioController();
+  const orbitNumber = nextScrubOrbit++;
+  const orbit = controller.getOrbit(orbitNumber, [1, 2]);
+  orbit.output.disconnect();
+  const gain = new GainNode(context, {
+    gain: 1,
+    channelCount: 2,
+    channelCountMode: 'explicit',
+  });
+  orbit.output.connect(gain);
+  gain.connect(context.destination);
+  scratchBus = { orbitNumber, orbit, gain };
+}
+
+function endScrubBusGlobal(): void {
+  const bus = scratchBus;
+  if (!bus) {
+    return;
+  }
+  scratchBus = null;
+  const context = getAudioContext();
+  const now = context.currentTime;
+  const fadeSeconds = SCRUB_BUS_FADE_MS / 1000;
+  try {
+    bus.gain.gain.cancelScheduledValues(now);
+    bus.gain.gain.setValueAtTime(bus.gain.gain.value, now);
+    bus.gain.gain.linearRampToValueAtTime(0, now + fadeSeconds);
+  } catch (error) {
+    console.warn('Nie udało się wyciszyć magistrali scratch', error);
+  }
+  setTimeout(
+    () => {
+      try {
+        bus.orbit.output.disconnect();
+      } catch {
+        void 0;
+      }
+      try {
+        bus.orbit.disconnect();
+      } catch {
+        void 0;
+      }
+      try {
+        bus.gain.disconnect();
+      } catch {
+        void 0;
+      }
+      try {
+        const controller = getSuperdoughAudioController();
+        delete controller.nodes[bus.orbitNumber];
+      } catch {
+        void 0;
+      }
+    },
+    SCRUB_BUS_FADE_MS + 20,
+  );
+}
+
+function playScrubEventGlobal(event: ScrubEvent, options: ScrubPlayOptions): Promise<unknown> {
+  const bus = scratchBus;
+  if (!bus || !Number.isFinite(event.at) || !Number.isFinite(options.cps) || options.cps <= 0) {
+    return Promise.resolve();
+  }
+  const hap = event.handle as Partial<HapLike> | null;
+  if (!hap || typeof hap.ensureObjectValue !== 'function' || !hap.value) {
+    return Promise.resolve();
+  }
+  hap.ensureObjectValue();
+  const source = hap.value;
+  if (!source || typeof source !== 'object') {
+    return Promise.resolve();
+  }
+  const value: Record<string, unknown> = { ...source };
+  value.orbit = bus.orbitNumber;
+  value.room = 0;
+  value.delay = 0;
+  const release = Number(value.release);
+  value.release = Number.isFinite(release)
+    ? Math.min(release, options.releaseSeconds)
+    : options.releaseSeconds;
+  const durationSeconds =
+    event.durationCycles > 0
+      ? Math.min(event.durationCycles / options.cps, options.maxDurationSeconds)
+      : options.maxDurationSeconds;
+  const context = getAudioContext();
+  const targetTime = context.currentTime + Math.max(0, options.leadSeconds);
+  return superdough(
+    value,
+    targetTime,
+    Math.max(0.01, durationSeconds),
+    options.cps,
+    event.at,
+  ).catch((error) => {
+    console.warn('Nie udało się odegrać wycinka scrub', error);
+  });
 }
 
 function currentCycleGlobal(): number | null {
@@ -155,4 +327,9 @@ export const strudelRuntime: StrudelRuntime = {
   playPattern: (pattern) => playPatternGlobal(pattern),
   currentCycle: () => currentCycleGlobal(),
   hush: () => hushGlobal(),
+  queryScrubEvents: (pattern, fromCycle, toCycle, cps) =>
+    queryScrubEventsGlobal(pattern, fromCycle, toCycle, cps),
+  beginScrubBus: () => beginScrubBusGlobal(),
+  playScrubEvent: (event, options) => playScrubEventGlobal(event, options),
+  endScrubBus: () => endScrubBusGlobal(),
 };

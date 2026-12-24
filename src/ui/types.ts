@@ -15,3 +15,12 @@ export interface PlayingState {
   source: PlaySource;
   track?: TrackPlaybackInfo;
 }
+
+export interface ScrubUiState {
+  identity: number;
+  name: string;
+  totalLength: number;
+  cycle: number;
+  preparing: boolean;
+  wasPlaying: boolean;
+}

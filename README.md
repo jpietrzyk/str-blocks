@@ -104,6 +104,13 @@ sections:
 - Jeśli w chwili seeku trwa długie zdarzenie rozpoczęte wcześniej (np. `s("bd").slow(4)`), nie dostanie ono ponownego onsetu — dźwięk pojawi się od następnego ataku. To ograniczenie modelu patternów Strudela.
 - Zmiana CPM, startu/długości klipu lub listy bloków w trakcie odtwarzania z edytora zatrzymuje grę, żeby playhead i podświetlanie odpowiadały faktycznie granemu planowi. Zmiana nazwy lub `id` nie zatrzymuje odtwarzania.
 
+### Scrubowanie i odsłuch „scratch”
+
+- Uchwyt przy playheadzie lub znaczniku startu można przeciągnąć, żeby odsłuchać pozycję pod kursorem. Na linijce i pustym torze gest staje się scrubem po przesunięciu o około 4 px; krótkie kliknięcie nadal tylko ustawia start albo wykonuje seek.
+- Odsłuch „scratch” działa na zdarzeniach: ruch kursora w przód i w tył wyzwala krótkie, suche wycinki onsetów, które właśnie przekraczamy. To nie jest odtwarzanie wstecz, zmiana prędkości ani render wycinka audio — długie zdarzenie nie jest odtwarzane od środka, a kursor nieruchomy nie generuje dźwięku. Zaczepienie uchwytu odtwarza od razu ostatni onset z pół cyklu przed kursorem.
+- Podczas przeciągania track jest wyciszany, a powtarzane ruchy trafiają do osobnej magistrali scratch. Po zwolnieniu gestu grający track wznawia odtwarzanie od zaokrąglonego cyklu, a zatrzymany track tylko ustawia nowy cel startu. `Esc`, `pointercancel` i utrata capture anulują gest; grający track wraca wtedy do pozycji sprzed przeciągania.
+- Pierwszy scrub tracka, którego bloki nie były jeszcze skompilowane, może chwilę potrwać — pasek odtwarzacza pokazuje wtedy **Przygotowuję odsłuch...**. Podobnie pierwsze użycie niezaładowanego sampla może zostać pominięte, dopóki plik się nie wczyta.
+
 ## Stack
 
 - React + Vite + TypeScript
@@ -120,7 +127,7 @@ Przy starcie silnik rejestruje syntezatory, brzmienia ZZFX, instrumenty General 
 ## Ograniczenia MVP
 
 - Tylko Chromium (brak fallbacku dla Firefoksa/Safari).
-- Brak ciągłego scrubowania dźwięku podczas przeciągania, automatycznego przewijania timeline'u za playheadem i retriggerowania długich zdarzeń rozpoczętych przed pozycją seeku. Brak overrides per blok/sekcja (gain, mute/solo, efekty), miksera i eksportu audio. Pozycje klipów są całkowitoliczbowe (bez ułamkowych przesunięć i swingu).
+- Brak automatycznego przewijania timeline'u za playheadem, retriggerowania długich zdarzeń rozpoczętych przed pozycją seeku, tape-style varispeed/time-stretch oraz odtwarzania zdarzeń od środka w scrubie. Brak overrides per blok/sekcja (gain, mute/solo, efekty), miksera i eksportu audio. Pozycje klipów są całkowitoliczbowe (bez ułamkowych przesunięć i swingu).
 - Brak automatycznej propagacji zmiany `id`/usunięcia bloku do tracków — wiszące referencje są pokazywane jako brakujące bloki.
 - Domyślne brzmienia i sample wymagają internetu (soundfonty `gm_*` dociągają pliki przy pierwszym użyciu); pełny offline nie jest jeszcze obsługiwany.
 - Brak integracji z Gitem w UI — pliki commitujesz sam.

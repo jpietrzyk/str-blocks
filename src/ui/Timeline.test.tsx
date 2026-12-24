@@ -1,9 +1,23 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { Timeline } from './Timeline';
 import { assignTimelineLanes } from './timelineLayout';
 import type { TrackDraft } from './trackDraft';
+
+function stubCanvasRect(canvas: HTMLElement, left = 100) {
+  vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+    x: left,
+    y: 0,
+    left,
+    top: 0,
+    right: left + 480,
+    bottom: 100,
+    width: 480,
+    height: 100,
+    toJSON: () => ({}),
+  });
+}
 
 function draft(): TrackDraft {
   return {
@@ -274,5 +288,153 @@ describe('Timeline', () => {
     );
     fireEvent.keyDown(ruler, { key: 'Enter' });
     expect(onSeek).toHaveBeenCalledWith(3);
+  });
+
+  it('kliknięcie bez ruchu nadal wykonuje seek, a przeciągnięcie linią uruchamia scrub', async () => {
+    const onSeek = vi.fn();
+    const onScrubStart = vi.fn();
+    const onScrubMove = vi.fn();
+    const onScrubEnd = vi.fn();
+    const onScrubCancel = vi.fn();
+    const { container } = render(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        startCycle={0}
+        onSeek={onSeek}
+        onScrubStart={onScrubStart}
+        onScrubMove={onScrubMove}
+        onScrubEnd={onScrubEnd}
+        onScrubCancel={onScrubCancel}
+      />,
+    );
+    const canvas = container.querySelector('.timeline-canvas') as HTMLElement;
+    stubCanvasRect(canvas);
+
+    fireEvent.pointerDown(canvas, { pointerId: 1, button: 0, clientX: 140 });
+    fireEvent.pointerUp(canvas, { pointerId: 1, button: 0, clientX: 140 });
+    fireEvent.click(canvas, { clientX: 140 });
+    expect(onSeek).toHaveBeenLastCalledWith(1);
+    expect(onScrubStart).not.toHaveBeenCalled();
+
+    onSeek.mockClear();
+    fireEvent.pointerDown(canvas, { pointerId: 2, button: 0, clientX: 140 });
+    fireEvent.pointerMove(canvas, { pointerId: 2, clientX: 156 });
+    expect(onScrubStart).toHaveBeenCalledWith(1);
+    expect(onScrubMove).toHaveBeenCalledWith(1.4);
+    fireEvent.pointerMove(canvas, { pointerId: 2, clientX: 196 });
+    fireEvent.pointerUp(canvas, { pointerId: 2, button: 0, clientX: 196 });
+
+    expect(onScrubMove).toHaveBeenLastCalledWith(2.4);
+    expect(onScrubEnd).toHaveBeenCalledWith(2.4);
+    expect(onScrubCancel).not.toHaveBeenCalled();
+    fireEvent.click(canvas, { clientX: 196 });
+    expect(onSeek).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(onScrubEnd).toHaveBeenCalledTimes(1));
+  });
+
+  it('przeciąga uchwyt znacznika startu z podglądem pozycji i aktywnego klipu', async () => {
+    const onScrubStart = vi.fn();
+    const onScrubMove = vi.fn();
+    const onScrubEnd = vi.fn();
+    const { container } = render(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        startCycle={2}
+        onScrubStart={onScrubStart}
+        onScrubMove={onScrubMove}
+        onScrubEnd={onScrubEnd}
+      />,
+    );
+    const canvas = container.querySelector('.timeline-canvas') as HTMLElement;
+    stubCanvasRect(canvas);
+    const handle = container.querySelector('.timeline-scrub-handle') as HTMLElement;
+
+    fireEvent.pointerDown(handle, { pointerId: 3, button: 0, clientX: 184 });
+    expect(onScrubStart).toHaveBeenCalledWith(2);
+    expect(container.querySelector('.timeline-playhead')).toHaveStyle({ left: '80px' });
+    expect(container.querySelector('.timeline-start-marker')).not.toBeInTheDocument();
+    expect(screen.getByText('Scratch: cykl 2 / 12')).toBeInTheDocument();
+
+    fireEvent.pointerMove(canvas, { pointerId: 3, clientX: 264 });
+    await waitFor(() => expect(onScrubMove).toHaveBeenLastCalledWith(4));
+    expect(screen.getByText('Scratch: cykl 4 / 12')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Klip Drop (start 4, długość 8)' })).toHaveClass('active');
+
+    fireEvent.pointerUp(canvas, { pointerId: 3, button: 0, clientX: 264 });
+    expect(onScrubEnd).toHaveBeenCalledWith(4);
+    await waitFor(() => expect(container.querySelector('.timeline-playhead')).not.toBeInTheDocument());
+    expect(screen.getByText('Start: cykl 2 / 12')).toBeInTheDocument();
+  });
+
+  it('anuluje scrub Escape, pointercancel i utratą capture, przywracając widok', async () => {
+    const onSeek = vi.fn();
+    const onScrubStart = vi.fn();
+    const onScrubEnd = vi.fn();
+    const onScrubCancel = vi.fn();
+    const { container, unmount } = render(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        startCycle={2}
+        onSeek={onSeek}
+        onScrubStart={onScrubStart}
+        onScrubEnd={onScrubEnd}
+        onScrubCancel={onScrubCancel}
+      />,
+    );
+    const canvas = container.querySelector('.timeline-canvas') as HTMLElement;
+    stubCanvasRect(canvas);
+    const handle = container.querySelector('.timeline-scrub-handle') as HTMLElement;
+
+    fireEvent.pointerDown(handle, { pointerId: 4, button: 0, clientX: 184 });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onScrubCancel).toHaveBeenCalledTimes(1);
+    expect(onScrubEnd).not.toHaveBeenCalled();
+    expect(container.querySelector('.timeline-playhead')).not.toBeInTheDocument();
+    fireEvent.pointerUp(canvas, { pointerId: 4, button: 0, clientX: 184 });
+    fireEvent.click(canvas, { clientX: 184 });
+    expect(onSeek).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(handle, { pointerId: 5, button: 0, clientX: 184 });
+    fireEvent.pointerCancel(canvas, { pointerId: 5 });
+    expect(onScrubCancel).toHaveBeenCalledTimes(2);
+
+    fireEvent.pointerDown(handle, { pointerId: 6, button: 0, clientX: 184 });
+    fireEvent.lostPointerCapture(canvas, { pointerId: 6 });
+    expect(onScrubCancel).toHaveBeenCalledTimes(3);
+    expect(onScrubEnd).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
+  it('nie rozpoczyna scrubu przy przeciąganiu klipu', () => {
+    const onScrubStart = vi.fn();
+    const { container } = render(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        onScrubStart={onScrubStart}
+      />,
+    );
+    const canvas = container.querySelector('.timeline-canvas') as HTMLElement;
+    stubCanvasRect(canvas);
+    const lead = screen.getByRole('button', { name: 'Klip Lead (start 2, długość 2)' });
+
+    fireEvent.pointerDown(lead, { pointerId: 7, button: 0, clientX: 200 });
+    fireEvent.pointerMove(lead, { pointerId: 7, clientX: 250 });
+    fireEvent.pointerUp(lead, { pointerId: 7, clientX: 250 });
+
+    expect(onScrubStart).not.toHaveBeenCalled();
   });
 });

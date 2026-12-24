@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -11,6 +12,7 @@ import {
   normalizeCycle,
   type PlaybackPosition,
 } from '../domain/playback';
+import { clampScrubCycle, SCRUB_DRAG_THRESHOLD_PX } from '../domain/scrub';
 import type { TrackDraft } from './trackDraft';
 import { usePlayhead } from './usePlayhead';
 import {
@@ -36,6 +38,17 @@ interface DragState {
   originLength: number;
 }
 
+interface ScrubGesture {
+  pointerId: number;
+  mode: 'pending' | 'active' | 'cancelled';
+  startX: number;
+  grabOffset: number;
+  initialCycle: number;
+  rect: DOMRect;
+  totalLength: number;
+  lastSentCycle: number | null;
+}
+
 interface TimelineProps {
   draft: TrackDraft;
   selectedIndex: number | null;
@@ -47,6 +60,10 @@ interface TimelineProps {
   startCycle?: number;
   onSeek?: (cycle: number) => void;
   onSeekPreview?: (cycle: number) => void;
+  onScrubStart?: (cycle: number) => void;
+  onScrubMove?: (cycle: number) => void;
+  onScrubEnd?: (cycle: number) => void;
+  onScrubCancel?: () => void;
 }
 
 export function Timeline({
@@ -60,33 +77,352 @@ export function Timeline({
   startCycle = 0,
   onSeek,
   onSeekPreview,
+  onScrubStart,
+  onScrubMove,
+  onScrubEnd,
+  onScrubCancel,
 }: TimelineProps) {
   const dragRef = useRef<DragState | null>(null);
+  const scrubGestureRef = useRef<ScrubGesture | null>(null);
+  const pendingScrubCycleRef = useRef<number | null>(null);
+  const scrubFrameRef = useRef<number | null>(null);
+  const suppressClickRef = useRef(false);
+  const suppressTimerRef = useRef<number | null>(null);
+  const cancelScrubRef = useRef<() => void>(() => {});
+  const callbacksRef = useRef({
+    onScrubStart,
+    onScrubMove,
+    onScrubEnd,
+    onScrubCancel,
+  });
+  const canvasRef = useRef<HTMLDivElement | null>(null);
   const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
+  const [scrubPreview, setScrubPreview] = useState<number | null>(null);
   const clips = assignTimelineLanes(draft.sections);
   const totalCycles = clips.reduce((max, clip) => Math.max(max, clip.start + clip.length), 0);
   const canvasCycles = Math.max(MIN_CANVAS_CYCLES, Math.ceil(totalCycles));
   const seekTotal = Number.isFinite(totalCycles) && totalCycles > 0 ? Math.floor(totalCycles) : 0;
   const maxCycle = Math.max(seekTotal - 1, 0);
   const targetCycle = clampStartCycle(startCycle, seekTotal);
-  const connectedPlayhead = usePlayhead(playbackSessionId, getTrackPosition);
+  const scrubbing = scrubPreview !== null && seekTotal > 0;
+  const connectedPlayhead = usePlayhead(scrubbing ? null : playbackSessionId, getTrackPosition);
   const livePlayhead =
     playbackSessionId !== null ? (connectedPlayhead ?? targetCycle) : null;
   const effectivePlayheadCycle = playheadCycle === undefined ? livePlayhead : playheadCycle;
+  const basePlaying = effectivePlayheadCycle !== null && seekTotal > 0;
+  const basePlayhead = basePlaying
+    ? normalizeCycle(effectivePlayheadCycle, seekTotal)
+    : null;
+  const displayPlayhead = scrubbing
+    ? clampScrubCycle(scrubPreview, seekTotal)
+    : basePlayhead;
+  const markerPlaying = displayPlayhead !== null;
   const lanes = clips.reduce((max, clip) => Math.max(max, clip.lane + 1), 1);
   const ticks = Array.from({ length: canvasCycles + 1 }, (_, cycle) => cycle);
-  const playing = effectivePlayheadCycle !== null && seekTotal > 0;
-  const playhead = playing ? normalizeCycle(effectivePlayheadCycle, seekTotal) : null;
   const activeIndices = new Set<number>();
-  if (playhead !== null) {
-    for (const position of activeClipIndices(clips, playhead)) {
+  if (displayPlayhead !== null) {
+    for (const position of activeClipIndices(clips, displayPlayhead)) {
       const clip = clips[position];
       if (clip && !clip.invalid) {
         activeIndices.add(clip.index);
       }
     }
   }
-  const startMarker = !playing && seekTotal > 0 ? targetCycle : null;
+  const startMarker = !markerPlaying && seekTotal > 0 ? targetCycle : null;
+  const handleCycle = displayPlayhead ?? startMarker;
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        cancelScrubRef.current();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      if (scrubFrameRef.current !== null) {
+        cancelAnimationFrame(scrubFrameRef.current);
+      }
+      if (suppressTimerRef.current !== null) {
+        window.clearTimeout(suppressTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    callbacksRef.current = { onScrubStart, onScrubMove, onScrubEnd, onScrubCancel };
+    cancelScrubRef.current = cancelScrubGesture;
+  });
+
+  function clearSuppressTimer() {
+    if (suppressTimerRef.current !== null) {
+      window.clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
+  }
+
+  function suppressClickNow() {
+    clearSuppressTimer();
+    suppressClickRef.current = true;
+  }
+
+  function scheduleSuppressClear() {
+    clearSuppressTimer();
+    suppressTimerRef.current = window.setTimeout(() => {
+      suppressClickRef.current = false;
+      suppressTimerRef.current = null;
+    }, 0);
+  }
+
+  function stopScrubFrame() {
+    if (scrubFrameRef.current !== null) {
+      cancelAnimationFrame(scrubFrameRef.current);
+      scrubFrameRef.current = null;
+    }
+    pendingScrubCycleRef.current = null;
+  }
+
+  function capturePointer(pointerId: number) {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof canvas.setPointerCapture !== 'function') {
+      return;
+    }
+    try {
+      canvas.setPointerCapture(pointerId);
+    } catch {
+      void 0;
+    }
+  }
+
+  function releasePointer(pointerId: number) {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof canvas.releasePointerCapture !== 'function') {
+      return;
+    }
+    try {
+      if (typeof canvas.hasPointerCapture === 'function' && !canvas.hasPointerCapture(pointerId)) {
+        return;
+      }
+      canvas.releasePointerCapture(pointerId);
+    } catch {
+      void 0;
+    }
+  }
+
+  function cycleFromClientX(clientX: number, grabOffset: number, rect: DOMRect, total: number) {
+    const raw = (clientX - rect.left - grabOffset) / TIMELINE_PX_PER_CYCLE;
+    return clampScrubCycle(raw, total);
+  }
+
+  function flushScrubMove() {
+    scrubFrameRef.current = null;
+    const cycle = pendingScrubCycleRef.current;
+    const gesture = scrubGestureRef.current;
+    pendingScrubCycleRef.current = null;
+    if (cycle === null || !gesture || gesture.mode !== 'active') {
+      return;
+    }
+    gesture.lastSentCycle = cycle;
+    setScrubPreview(cycle);
+    callbacksRef.current.onScrubMove?.(cycle);
+  }
+
+  function scheduleScrubMove(cycle: number) {
+    pendingScrubCycleRef.current = cycle;
+    if (scrubFrameRef.current === null) {
+      scrubFrameRef.current = requestAnimationFrame(flushScrubMove);
+    }
+  }
+
+  function beginActiveScrub(
+    gesture: ScrubGesture,
+    initialCycle: number,
+    currentCycle: number,
+  ) {
+    gesture.mode = 'active';
+    gesture.lastSentCycle = initialCycle;
+    capturePointer(gesture.pointerId);
+    suppressClickNow();
+    setScrubPreview(currentCycle);
+    callbacksRef.current.onScrubStart?.(initialCycle);
+    if (currentCycle !== initialCycle) {
+      gesture.lastSentCycle = currentCycle;
+      setScrubPreview(currentCycle);
+      callbacksRef.current.onScrubMove?.(currentCycle);
+    }
+  }
+
+  function clearCancelledGesture() {
+    const existing = scrubGestureRef.current;
+    if (existing?.mode === 'cancelled') {
+      scrubGestureRef.current = null;
+      releasePointer(existing.pointerId);
+    }
+  }
+
+  function handleScrubHandlePointerDown(
+    event: ReactPointerEvent<HTMLDivElement>,
+    markerCycle: number,
+  ) {
+    if (seekTotal <= 0 || (event.button !== undefined && event.button !== 0)) {
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    clearCancelledGesture();
+    clearSuppressTimer();
+    suppressClickRef.current = false;
+    const rect = canvas.getBoundingClientRect();
+    const grabOffset =
+      event.clientX - (rect.left + markerCycle * TIMELINE_PX_PER_CYCLE);
+    const cycle = cycleFromClientX(event.clientX, grabOffset, rect, seekTotal);
+    const gesture: ScrubGesture = {
+      pointerId: event.pointerId,
+      mode: 'pending',
+      startX: event.clientX,
+      grabOffset,
+      initialCycle: cycle,
+      rect,
+      totalLength: seekTotal,
+      lastSentCycle: null,
+    };
+    scrubGestureRef.current = gesture;
+    beginActiveScrub(gesture, cycle, cycle);
+  }
+
+  function handleCanvasPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (seekTotal <= 0 || (event.button !== undefined && event.button !== 0)) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('.timeline-clip') || target?.closest('.timeline-scrub-handle')) {
+      return;
+    }
+    clearCancelledGesture();
+    clearSuppressTimer();
+    suppressClickRef.current = false;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const cycle = cycleFromClientX(event.clientX, 0, rect, seekTotal);
+    scrubGestureRef.current = {
+      pointerId: event.pointerId,
+      mode: 'pending',
+      startX: event.clientX,
+      grabOffset: 0,
+      initialCycle: cycle,
+      rect,
+      totalLength: seekTotal,
+      lastSentCycle: null,
+    };
+  }
+
+  function handleCanvasPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const gesture = scrubGestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId || gesture.mode === 'cancelled') {
+      return;
+    }
+    if (gesture.mode === 'pending') {
+      if (Math.abs(event.clientX - gesture.startX) < SCRUB_DRAG_THRESHOLD_PX) {
+        return;
+      }
+      event.preventDefault();
+      const cycle = cycleFromClientX(
+        event.clientX,
+        gesture.grabOffset,
+        gesture.rect,
+        gesture.totalLength,
+      );
+      beginActiveScrub(gesture, gesture.initialCycle, cycle);
+      return;
+    }
+    scheduleScrubMove(
+      cycleFromClientX(event.clientX, gesture.grabOffset, gesture.rect, gesture.totalLength),
+    );
+  }
+
+  function handleCanvasPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    const gesture = scrubGestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) {
+      return;
+    }
+    if (gesture.mode === 'pending') {
+      scrubGestureRef.current = null;
+      return;
+    }
+    if (gesture.mode === 'cancelled') {
+      scrubGestureRef.current = null;
+      scheduleSuppressClear();
+      releasePointer(event.pointerId);
+      return;
+    }
+    event.preventDefault();
+    const cycle = cycleFromClientX(
+      event.clientX,
+      gesture.grabOffset,
+      gesture.rect,
+      gesture.totalLength,
+    );
+    stopScrubFrame();
+    if (cycle !== gesture.lastSentCycle) {
+      callbacksRef.current.onScrubMove?.(cycle);
+    }
+    callbacksRef.current.onScrubEnd?.(cycle);
+    scrubGestureRef.current = null;
+    setScrubPreview(null);
+    scheduleSuppressClear();
+    releasePointer(event.pointerId);
+  }
+
+  function cancelScrubGesture(immediate = false) {
+    const gesture = scrubGestureRef.current;
+    if (!gesture) {
+      return;
+    }
+    if (gesture.mode === 'cancelled') {
+      if (immediate) {
+        scrubGestureRef.current = null;
+        stopScrubFrame();
+        clearSuppressTimer();
+        suppressClickRef.current = false;
+        releasePointer(gesture.pointerId);
+      }
+      return;
+    }
+    const active = gesture.mode === 'active';
+    stopScrubFrame();
+    if (!active) {
+      scrubGestureRef.current = null;
+      return;
+    }
+    setScrubPreview(null);
+    callbacksRef.current.onScrubCancel?.();
+    if (immediate) {
+      scrubGestureRef.current = null;
+      clearSuppressTimer();
+      suppressClickRef.current = false;
+      releasePointer(gesture.pointerId);
+    } else {
+      gesture.mode = 'cancelled';
+    }
+  }
+
+  function handleCanvasPointerCancel(event: ReactPointerEvent<HTMLDivElement>) {
+    const gesture = scrubGestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) {
+      return;
+    }
+    cancelScrubGesture(true);
+  }
+
+  function handleLostPointerCapture(event: ReactPointerEvent<HTMLDivElement>) {
+    const gesture = scrubGestureRef.current;
+    if (gesture && gesture.pointerId === event.pointerId) {
+      cancelScrubGesture(true);
+    }
+  }
 
   function startDrag(event: ReactPointerEvent<HTMLElement>, clip: TimelineClip, mode: DragState['mode']) {
     if (event.button !== undefined && event.button !== 0) {
@@ -99,7 +435,7 @@ export function Timeline({
       try {
         button.setPointerCapture(event.pointerId);
       } catch {
-        // Pointer capture is unavailable in some environments; bubbling still handles the drag.
+        void 0;
       }
     }
     dragRef.current = {
@@ -139,12 +475,17 @@ export function Timeline({
       try {
         event.currentTarget.releasePointerCapture(event.pointerId);
       } catch {
-        // Ignore release failures after a cancelled or unsupported pointer capture.
+        void 0;
       }
     }
   }
 
   function handleCanvasClick(event: ReactMouseEvent<HTMLDivElement>) {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      clearSuppressTimer();
+      return;
+    }
     if (seekTotal <= 0) {
       return;
     }
@@ -181,7 +522,7 @@ export function Timeline({
     }
     event.preventDefault();
     const cycle = clampStartCycle(next, seekTotal);
-    if (playing) {
+    if (basePlaying) {
       onSeekPreview?.(cycle);
     } else {
       onSeek?.(cycle);
@@ -195,22 +536,30 @@ export function Timeline({
       <div className="timeline-head">
         <h3>Timeline</h3>
         <span className="timeline-position">
-          {playing && playhead !== null
-            ? `Pozycja: cykl ${Math.floor(playhead)} / ${seekTotal}`
-            : seekTotal > 0
-              ? `Start: cykl ${targetCycle} / ${seekTotal}`
-              : 'Brak cykli'}
+          {scrubbing && displayPlayhead !== null
+            ? `Scratch: cykl ${Math.floor(displayPlayhead)} / ${seekTotal}`
+            : basePlaying && basePlayhead !== null
+              ? `Pozycja: cykl ${Math.floor(basePlayhead)} / ${seekTotal}`
+              : seekTotal > 0
+                ? `Start: cykl ${targetCycle} / ${seekTotal}`
+                : 'Brak cykli'}
         </span>
         <span className="field-hint">Cykle · takt co 4 cykle · nakładające się klipy na osobnych torach</span>
       </div>
       <div className="timeline-scroll">
         <div
-          className="timeline-canvas"
+          ref={canvasRef}
+          className={`timeline-canvas ${scrubbing ? 'scrubbing' : ''}`}
           style={{
             width: canvasCycles * TIMELINE_PX_PER_CYCLE,
             height: RULER_HEIGHT + lanes * LANE_HEIGHT + 8,
           }}
           onClick={handleCanvasClick}
+          onPointerDown={handleCanvasPointerDown}
+          onPointerMove={handleCanvasPointerMove}
+          onPointerUp={handleCanvasPointerUp}
+          onPointerCancel={handleCanvasPointerCancel}
+          onLostPointerCapture={handleLostPointerCapture}
         >
           <div
             className="timeline-ruler"
@@ -311,11 +660,20 @@ export function Timeline({
               aria-hidden="true"
             />
           )}
-          {playhead !== null && (
+          {displayPlayhead !== null && (
             <div
-              className="timeline-playhead"
-              style={{ left: playhead * TIMELINE_PX_PER_CYCLE }}
+              className={`timeline-playhead ${scrubbing ? 'scrubbing' : ''}`}
+              style={{ left: displayPlayhead * TIMELINE_PX_PER_CYCLE }}
               aria-hidden="true"
+            />
+          )}
+          {handleCycle !== null && (
+            <div
+              className={`timeline-scrub-handle ${scrubbing ? 'scrubbing' : ''}`}
+              style={{ left: handleCycle * TIMELINE_PX_PER_CYCLE }}
+              title="Przeciągnij, aby odsłuchać (scratch)"
+              aria-hidden="true"
+              onPointerDown={(event) => handleScrubHandlePointerDown(event, handleCycle)}
             />
           )}
         </div>
