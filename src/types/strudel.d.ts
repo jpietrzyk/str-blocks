@@ -87,13 +87,27 @@ declare module '@strudel/core' {
 declare module '@strudel/webaudio' {
   export interface AudioOrbitLike {
     output: GainNode;
+    summingNode?: GainNode;
     disconnect(): void;
   }
 
   export interface AudioControllerLike {
     nodes: Record<number, AudioOrbitLike>;
+    buses?: Record<number, unknown>;
     getOrbit(orbit: number, channels?: number[]): AudioOrbitLike;
+    duck?(targetOrbits: unknown, t: number, onsettime?: number, attacktime?: number, depth?: number): void;
+    getBus?(busNum: number): unknown;
   }
+
+  export const DEFAULT_MAX_POLYPHONY: number;
+  export function setMaxPolyphony(polyphony: number): void;
+  export function onceEnded(node: AudioScheduledSourceNode, callback: () => void): void;
+  export function setAudioContext(context: AudioContext | OfflineAudioContext): BaseAudioContext;
+  export function setSuperdoughAudioController(
+    controller: AudioControllerLike,
+  ): AudioControllerLike;
+  export function getAudioContext(): AudioContext;
+  export function getSuperdoughAudioController(): AudioControllerLike;
 
   export interface StrudelRepl {
     evaluate(code: string, autoplay?: boolean, shouldHush?: boolean): Promise<unknown>;
@@ -117,7 +131,6 @@ declare module '@strudel/webaudio' {
   ): Promise<void>;
   export function aliasBank(source: string | Record<string, unknown>): Promise<void>;
   export function getAudioContext(): AudioContext;
-  export function getSuperdoughAudioController(): AudioControllerLike;
   export function superdough(
     value: Record<string, unknown>,
     time: number,

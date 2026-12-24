@@ -4,6 +4,7 @@ import * as mini from '@strudel/mini';
 import * as tonal from '@strudel/tonal';
 import * as webaudio from '@strudel/webaudio';
 import {
+  DEFAULT_MAX_POLYPHONY,
   aliasBank,
   getADSRValues,
   getAudioContext,
@@ -13,12 +14,17 @@ import {
   getSound,
   getSuperdoughAudioController,
   initAudioOnFirstClick,
+  onceEnded,
   registerSound,
   registerSynthSounds,
   registerZZFXSounds,
   samples,
+  setAudioContext,
+  setMaxPolyphony,
+  setSuperdoughAudioController,
   superdough,
   webaudioRepl,
+  type AudioControllerLike,
   type AudioOrbitLike,
   type StrudelRepl,
 } from '@strudel/webaudio';
@@ -41,6 +47,17 @@ import {
   type QueryState,
 } from '@strudel/core';
 import {
+  EFFECT_TAIL_FADE_IN_SECONDS,
+  EFFECT_TAIL_FADE_OUT_SECONDS,
+  EFFECT_TAIL_MAX_EVENTS,
+  EFFECT_TAIL_MAX_ORBITS,
+  EFFECT_TAIL_MAX_SECONDS,
+  EFFECT_TAIL_SOURCE_LOOKBACK_SECONDS,
+  orbitEffectProfile,
+  orbitEffectWindows,
+  type OrbitEffectProfile,
+} from '../domain/effectTail';
+import {
   envelopeLevelAt,
   RETRIGGER_FADE_IN_SECONDS,
   RETRIGGER_MIN_HOLD_CYCLES,
@@ -50,8 +67,10 @@ import {
 import { SCRUB_BUS_FADE_MS, SCRUB_LEAD_SECONDS } from '../domain/scrub';
 import { prebakeSounds } from './prebake';
 import type {
+  EffectTailRenderOptions,
   PatternClip,
   PatternEvent,
+  PreparedEffectTail,
   PreparedEventSlice,
   RetriggerOptions,
   ScrubEvent,
@@ -62,11 +81,25 @@ import type {
 let repl: StrudelRepl | null = null;
 let initDone: Promise<unknown> | null = null;
 let configured = false;
+let liveAudioContext: AudioContext | null = null;
+let activeEffectRender: Promise<void> | null = null;
 
 interface ScrubVoice {
   orbitNumber: number;
   orbit: AudioOrbitLike;
   gain: GainNode;
+  context: AudioContext;
+  controller: AudioControllerLike;
+}
+
+interface EffectTailSoundSpec {
+  buffer: AudioBuffer;
+}
+
+interface EffectTailVoice {
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+  context: AudioContext;
 }
 
 interface RetriggerSoundSpec {
@@ -82,15 +115,23 @@ interface RetriggerSoundSpec {
 }
 
 const RETRIGGER_SOUND_KEY = '__str_blocks_retrigger';
+const EFFECT_TAIL_SOUND_KEY = '__str_blocks_effect_tail';
+const EFFECT_TAIL_VOICE_FADE_SECONDS = 0.015;
+const EFFECT_TAIL_SILENCE_THRESHOLD = 1e-5;
+const EFFECT_TAIL_REVERB_WAIT_MS = 5000;
+const ORBIT_RESET_FADE_SECONDS = 0.015;
 const SAMPLE_DEFAULT_ADSR: readonly [number, number, number, number] = [0.001, 0.001, 1, 0.01];
 const SYNTH_DEFAULT_ADSR: readonly [number, number, number, number] = [0.001, 0.05, 0.6, 0.01];
 const SOUNDFONT_DEFAULT_ADSR: readonly [number, number, number, number] = [0.001, 0.001, 1, 0.01];
 const RETRIGGER_SOUND_DATA = { type: 'retrigger', prebake: true } as const;
+const EFFECT_TAIL_SOUND_DATA = { type: 'effecttail', prebake: true } as const;
 
 let scrubGeneration = 0;
 let scrubActive = false;
 let scrubVoices: ScrubVoice[] = [];
 let retriggerSoundRegistered = false;
+let effectTailSoundRegistered = false;
+let effectTailVoices: EffectTailVoice[] = [];
 let nextScrubOrbit = 100000;
 const SCRUB_QUERY_PAD = 1e-6;
 const SCRUB_QUERY_TOLERANCE = 1e-9;
@@ -127,6 +168,7 @@ function timelinePatternGlobal(
   totalLength: number,
   startCycle = 0,
   catchUp?: PreparedEventSlice[],
+  effectTails?: PreparedEffectTail[],
 ): unknown {
   if (!Number.isInteger(totalLength) || totalLength < 1) {
     throw new Error('Długość timeline\u2019u musi być dodatnią liczbą całkowitą.');
@@ -146,16 +188,59 @@ function timelinePatternGlobal(
   });
   const timeline = stack(...parts).slow(totalLength).restartJoin();
   const shifted = startCycle === 0 ? timeline : timeline.early(startCycle);
-  if (!catchUp || catchUp.length === 0) {
-    return shifted;
-  }
-  const ordered = catchUp
+
+  const overlays: Array<{
+    order: number;
+    sortAt: number;
+    holdCycles: number;
+    value: Record<string, unknown>;
+    context: Record<string, unknown>;
+  }> = [];
+  const orderedCatchUp = (catchUp ?? [])
     .filter((slice) => Number.isFinite(slice.holdCycles) && slice.holdCycles > 0)
     .slice()
     .sort((left, right) => left.event.at - right.event.at);
-  if (ordered.length === 0) {
+  for (const slice of orderedCatchUp) {
+    overlays.push({
+      order: 1,
+      sortAt: slice.event.at,
+      holdCycles: slice.holdCycles,
+      value: { ...slice.value },
+      context: { catchUp: true },
+    });
+  }
+  const orderedTails = (effectTails ?? [])
+    .filter(
+      (tail) =>
+        tail &&
+        Number.isFinite(tail.holdCycles) &&
+        tail.holdCycles > 0 &&
+        tail.buffer &&
+        tail.buffer.duration > 0,
+    )
+    .slice()
+    .sort((left, right) => left.orbit - right.orbit);
+  for (const tail of orderedTails) {
+    overlays.push({
+      order: 0,
+      sortAt: tail.orbit,
+      holdCycles: tail.holdCycles,
+      value: {
+        s: EFFECT_TAIL_SOUND_KEY,
+        orbit: tail.orbit,
+        room: 0,
+        delay: 0,
+        postgain: 1,
+        gain: 1,
+        __effectTailSpec: { buffer: tail.buffer } satisfies EffectTailSoundSpec,
+      },
+      context: { effectTail: true },
+    });
+  }
+  if (overlays.length === 0) {
     return shifted;
   }
+  overlays.sort((left, right) => left.order - right.order || left.sortAt - right.sortAt);
   const base = shifted as unknown as {
     query(state: QueryState): HapLike[];
     _steps?: unknown;
@@ -167,8 +252,8 @@ function timelinePatternGlobal(
     if (!Number.isFinite(queryBegin) || !Number.isFinite(queryEnd) || queryBegin > 0 || queryEnd <= 0) {
       return haps;
     }
-    for (const slice of ordered) {
-      const hold = Math.max(slice.holdCycles, RETRIGGER_MIN_HOLD_CYCLES);
+    for (const overlay of overlays) {
+      const hold = Math.max(overlay.holdCycles, RETRIGGER_MIN_HOLD_CYCLES);
       const partBegin = Math.max(0, queryBegin);
       const partEnd = Math.min(hold, queryEnd);
       if (partEnd <= partBegin) {
@@ -176,7 +261,7 @@ function timelinePatternGlobal(
       }
       const whole = new TimeSpan(0, hold);
       const part = new TimeSpan(partBegin, partEnd);
-      haps.push(new Hap(whole, part, { ...slice.value }, { catchUp: true }));
+      haps.push(new Hap(whole, part, { ...overlay.value }, overlay.context));
     }
     return haps;
   }, base._steps);
@@ -312,6 +397,1001 @@ function clampLevel(level: number): number {
     return 0;
   }
   return Math.min(1, Math.max(0, level));
+}
+
+interface FeedbackDelayLike extends DelayNode {
+  feedback: AudioParam;
+  feedbackGain: GainNode;
+  delayGain: GainNode;
+  start(t?: number): void;
+}
+
+interface ReverbNodeLike extends ConvolverNode {
+  duration?: number;
+  fade?: number;
+  lp?: number;
+  dim?: number;
+  ir?: AudioBuffer;
+  irspeed?: number;
+  irbegin?: number;
+  generate?: (
+    d?: number,
+    fade?: number,
+    lp?: number,
+    dim?: number,
+    ir?: AudioBuffer,
+    irspeed?: number,
+    irbegin?: number,
+  ) => void;
+}
+
+interface OfflineContextLike extends OfflineAudioContext {
+  createFeedbackDelay(wet: number, time: number, feedback: number): FeedbackDelayLike;
+  createReverb(
+    duration?: number,
+    fade?: number,
+    lp?: number,
+    dim?: number,
+    ir?: AudioBuffer,
+    irspeed?: number,
+    irbegin?: number,
+  ): ReverbNodeLike;
+}
+
+interface HistoryScheduleEntry {
+  timeSeconds: number;
+  value: Record<string, unknown>;
+  durationSeconds: number;
+  cycle: number;
+}
+
+interface OrbitHistoryPlan {
+  orbit: number;
+  historyStartCycle: number;
+  historyDurationSeconds: number;
+  tailSeconds: number;
+  entries: HistoryScheduleEntry[];
+  baseProfile: OrbitEffectProfile;
+}
+
+function getLiveAudioContext(): AudioContext {
+  return liveAudioContext ?? getAudioContext();
+}
+
+async function waitForEffectRender(): Promise<void> {
+  const pending = activeEffectRender;
+  if (pending) {
+    try {
+      await pending;
+    } catch {
+      void 0;
+    }
+  }
+}
+
+function hasChanged(now: unknown, before: unknown): boolean {
+  return now !== undefined && now !== before;
+}
+
+class EffectHistoryOrbit {
+  readonly audioContext: OfflineContextLike;
+  readonly output: GainNode;
+  readonly summingNode: GainNode;
+  readonly capture: GainNode;
+  private readonly gateSeconds: number;
+  private delayGate?: GainNode;
+  private reverbGate?: GainNode;
+  private djfNode?: GainNode;
+  private lastDelaySeconds = 0;
+  private lastDelayFeedback = 0;
+  private reverbGenerationPending = false;
+  private reverbGenerationPrevious: AudioBuffer | null = null;
+  delayNode?: FeedbackDelayLike;
+  reverbNode?: ReverbNodeLike;
+
+  constructor(audioContext: OfflineContextLike, gateSeconds: number) {
+    this.audioContext = audioContext;
+    this.gateSeconds = gateSeconds;
+    this.output = new GainNode(audioContext, {
+      gain: 1,
+      channelCount: 2,
+      channelCountMode: 'explicit',
+    });
+    this.summingNode = new GainNode(audioContext, {
+      gain: 1,
+      channelCount: 2,
+      channelCountMode: 'explicit',
+    });
+    this.capture = new GainNode(audioContext, {
+      gain: 1,
+      channelCount: 2,
+      channelCountMode: 'explicit',
+    });
+    this.capture.connect(audioContext.destination);
+  }
+
+  private createGate(): GainNode {
+    const gate = this.audioContext.createGain();
+    gate.gain.setValueAtTime(1, 0);
+    if (this.gateSeconds > 0) {
+      gate.gain.setValueAtTime(0, this.gateSeconds);
+    } else {
+      gate.gain.setValueAtTime(0, 0);
+    }
+    return gate;
+  }
+
+  getDelay(delaytime = 0, feedback = 0.5, t = 0): FeedbackDelayLike {
+    const clampedFeedback = Math.min(0.98, Math.max(0, feedback));
+    this.lastDelaySeconds = delaytime;
+    this.lastDelayFeedback = clampedFeedback;
+    if (this.delayNode == null) {
+      this.delayNode = this.audioContext.createFeedbackDelay(1, delaytime, clampedFeedback);
+      this.delayGate = this.createGate();
+      this.delayGate.connect(this.delayNode);
+      this.delayNode.connect(this.capture);
+      this.delayNode.start?.(t);
+    }
+    if (this.delayNode.delayTime.value !== delaytime) {
+      this.delayNode.delayTime.setValueAtTime(delaytime, t);
+    }
+    if (this.delayNode.feedback.value !== clampedFeedback) {
+      this.delayNode.feedback.setValueAtTime(clampedFeedback, t);
+    }
+    return this.delayNode;
+  }
+
+  getReverb(
+    duration?: number,
+    fade?: number,
+    lp?: number,
+    dim?: number,
+    ir?: AudioBuffer,
+    irspeed?: number,
+    irbegin?: number,
+  ): ReverbNodeLike {
+    if (this.reverbNode == null) {
+      this.reverbNode = this.audioContext.createReverb(
+        duration,
+        fade,
+        lp,
+        dim,
+        ir,
+        irspeed,
+        irbegin,
+      );
+      this.reverbGate = this.createGate();
+      this.reverbGate.connect(this.reverbNode);
+      this.reverbNode.connect(this.capture);
+      this.reverbGenerationPending = ir == null && this.reverbNode.buffer == null;
+      this.reverbGenerationPrevious = this.reverbNode.buffer;
+    }
+    const node = this.reverbNode;
+    if (
+      hasChanged(duration, node.duration) ||
+      hasChanged(fade, node.fade) ||
+      hasChanged(lp, node.lp) ||
+      hasChanged(dim, node.dim) ||
+      hasChanged(irspeed, node.irspeed) ||
+      hasChanged(irbegin, node.irbegin) ||
+      node.ir !== ir
+    ) {
+      this.reverbGenerationPrevious = node.buffer;
+      this.reverbGenerationPending = ir == null;
+      node.generate?.(duration, fade, lp, dim, ir, irspeed, irbegin);
+      if (ir != null || node.buffer !== this.reverbGenerationPrevious) {
+        this.reverbGenerationPending = false;
+      }
+    }
+    return node;
+  }
+
+  private isReverbReady(): boolean {
+    const node = this.reverbNode;
+    if (!node) {
+      return true;
+    }
+    if (!this.reverbGenerationPending) {
+      return Boolean(node.buffer);
+    }
+    if (!node.buffer) {
+      return false;
+    }
+    return node.buffer !== this.reverbGenerationPrevious;
+  }
+
+  async waitForReverb(isCancelled?: () => boolean): Promise<boolean> {
+    const deadline = Date.now() + EFFECT_TAIL_REVERB_WAIT_MS;
+    while (!this.isReverbReady()) {
+      if (isCancelled?.() || Date.now() > deadline) {
+        return false;
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 10);
+      });
+    }
+    this.reverbGenerationPending = false;
+    return true;
+  }
+
+  sendDelay(node: AudioNode, amount: number): GainNode {
+    const send = this.audioContext.createGain();
+    send.gain.value = amount;
+    node.connect(send);
+    const input = this.delayGate ?? this.delayNode;
+    if (input) {
+      send.connect(input);
+    }
+    return send;
+  }
+
+  sendReverb(node: AudioNode, amount: number): GainNode {
+    const send = this.audioContext.createGain();
+    send.gain.value = amount;
+    node.connect(send);
+    const input = this.reverbGate ?? this.reverbNode;
+    if (input) {
+      send.connect(input);
+    }
+    return send;
+  }
+
+  connectToOutput(): void {
+    void 0;
+  }
+
+  duck(): void {
+    void 0;
+  }
+
+  getDjf(): GainNode {
+    if (this.djfNode == null) {
+      this.djfNode = this.audioContext.createGain();
+    }
+    return this.djfNode;
+  }
+
+  buildEffectiveProfile(base: OrbitEffectProfile): OrbitEffectProfile {
+    const profile: OrbitEffectProfile = { ...base };
+    if (this.delayNode) {
+      profile.hasDelay = true;
+      profile.delaySeconds = this.lastDelaySeconds;
+      profile.delayFeedback = this.lastDelayFeedback;
+    }
+    if (this.reverbNode) {
+      profile.hasRoom = true;
+      profile.roomDuration = this.reverbNode.duration;
+      profile.roomFade = this.reverbNode.fade;
+      profile.roomLp = this.reverbNode.lp;
+      profile.roomDim = this.reverbNode.dim;
+      profile.roomIrSpeed = this.reverbNode.irspeed;
+      profile.roomIrBegin = this.reverbNode.irbegin;
+      profile.customIr = this.reverbNode.ir != null;
+      profile.roomIrBuffer = profile.customIr
+        ? this.reverbNode.ir
+        : (this.reverbNode.buffer ?? undefined);
+    }
+    return profile;
+  }
+
+  disconnect(): void {
+    try {
+      this.capture.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.summingNode.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.output.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.delayGate?.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.reverbGate?.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.delayNode?.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.reverbNode?.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.djfNode?.disconnect();
+    } catch {
+      void 0;
+    }
+  }
+}
+
+class EffectHistoryController {
+  readonly audioContext: OfflineContextLike;
+  readonly gateSeconds: number;
+  readonly nodes: Record<number, EffectHistoryOrbit> = {};
+  readonly buses: Record<number, GainNode> = {};
+
+  constructor(audioContext: OfflineContextLike, gateSeconds: number) {
+    this.audioContext = audioContext;
+    this.gateSeconds = gateSeconds;
+  }
+
+  getOrbit(orbitNumber: number): EffectHistoryOrbit {
+    if (this.nodes[orbitNumber] == null) {
+      this.nodes[orbitNumber] = new EffectHistoryOrbit(this.audioContext, this.gateSeconds);
+    }
+    return this.nodes[orbitNumber];
+  }
+
+  getBus(busNumber: number): GainNode {
+    if (this.buses[busNumber] == null) {
+      const bus = this.audioContext.createGain();
+      bus.gain.value = 1;
+      this.buses[busNumber] = bus;
+    }
+    return this.buses[busNumber];
+  }
+
+  duck(): void {
+    void 0;
+  }
+}
+
+async function buildOrbitHistoryPlans(
+  pattern: unknown,
+  cps: number,
+  atCycle: number,
+  isCancelled?: () => boolean,
+): Promise<OrbitHistoryPlan[]> {
+  const maxLookbackCycles = Math.ceil(
+    (EFFECT_TAIL_MAX_SECONDS + EFFECT_TAIL_SOURCE_LOOKBACK_SECONDS) * cps,
+  );
+  const queryFrom = Math.max(0, atCycle - maxLookbackCycles);
+  const events = queryEventsGlobal(pattern, queryFrom, atCycle, cps);
+  const candidates: Array<{ event: PatternEvent; profile: OrbitEffectProfile }> = [];
+  for (const event of events) {
+    if (isCancelled?.()) {
+      return [];
+    }
+    if (
+      !Number.isFinite(event.at) ||
+      !Number.isFinite(event.durationCycles) ||
+      event.durationCycles <= 0 ||
+      !(event.at < atCycle - 1e-9)
+    ) {
+      continue;
+    }
+    const value = readHapValue(event.handle);
+    const profile = orbitEffectProfile(value, cps);
+    if (profile) {
+      candidates.push({ event, profile });
+    }
+  }
+  if (candidates.length === 0) {
+    return [];
+  }
+  const windows = orbitEffectWindows(
+    candidates.map((candidate) => candidate.profile),
+    atCycle,
+    cps,
+  ).slice(0, EFFECT_TAIL_MAX_ORBITS);
+  if (windows.length === 0) {
+    return [];
+  }
+
+  const plans: OrbitHistoryPlan[] = [];
+  for (const window of windows) {
+    if (isCancelled?.()) {
+      return [];
+    }
+    const historyDurationSeconds = Math.max(0, (atCycle - window.historyStartCycle) / cps);
+    if (!(window.tailSeconds > 0) || !(historyDurationSeconds > 0)) {
+      continue;
+    }
+    const orbitCandidates = candidates.filter(
+      (candidate) => candidate.profile.orbit === window.orbit,
+    );
+    if (orbitCandidates.length === 0) {
+      continue;
+    }
+    const entries: HistoryScheduleEntry[] = [];
+    for (const { event } of orbitCandidates) {
+      if (isCancelled?.()) {
+        return [];
+      }
+      if (event.at >= window.historyStartCycle - 1e-9) {
+        if (!(event.at < atCycle - 1e-9)) {
+          continue;
+        }
+        const value = readHapValue(event.handle);
+        if (!value) {
+          continue;
+        }
+        const timeSeconds = Math.max(0, (event.at - window.historyStartCycle) / cps);
+        if (!(timeSeconds < historyDurationSeconds)) {
+          continue;
+        }
+        const maxDurationSeconds = Math.max(0.001, (atCycle - event.at) / cps);
+        const durationSeconds = Math.min(
+          Math.max(event.durationCycles / cps, 0.001),
+          maxDurationSeconds,
+        );
+        const boundedValue: Record<string, unknown> = {
+          ...value,
+          orbit: window.orbit,
+        };
+        if (event.at + event.durationCycles > atCycle + 1e-9) {
+          boundedValue.release = 0.001;
+          if (boundedValue.FXrelease != null) {
+            boundedValue.FXrelease = 0.001;
+          }
+        }
+        entries.push({
+          timeSeconds,
+          value: boundedValue,
+          durationSeconds,
+          cycle: event.at,
+        });
+      } else {
+        if (
+          event.at <
+          window.historyStartCycle - EFFECT_TAIL_SOURCE_LOOKBACK_SECONDS * cps - 1e-9
+        ) {
+          continue;
+        }
+        let slice: PreparedEventSlice | null;
+        try {
+          slice = await prepareEventSliceGlobal(event, {
+            cps,
+            atCycle: window.historyStartCycle,
+            drySends: false,
+          });
+        } catch (error) {
+          console.warn('Nie udało się przygotować zdarzenia do historii efektu', error);
+          continue;
+        }
+        if (isCancelled?.()) {
+          return [];
+        }
+        if (
+          !slice ||
+          !Number.isFinite(slice.holdCycles) ||
+          slice.holdCycles <= 0 ||
+          slice.audibleEndCycles <= window.historyStartCycle + 1e-9
+        ) {
+          continue;
+        }
+        const durationSeconds = Math.min(
+          Math.max(slice.holdCycles / cps, 0.001),
+          historyDurationSeconds,
+        );
+        if (!(durationSeconds > 0)) {
+          continue;
+        }
+        const sliceValue: Record<string, unknown> = {
+          ...slice.value,
+          orbit: window.orbit,
+        };
+        if (slice.holdCycles / cps > historyDurationSeconds + 1e-9) {
+          sliceValue.release = 0.001;
+          if (sliceValue.FXrelease != null) {
+            sliceValue.FXrelease = 0.001;
+          }
+        }
+        entries.push({
+          timeSeconds: 0,
+          value: sliceValue,
+          durationSeconds,
+          cycle: event.at,
+        });
+      }
+    }
+    if (entries.length === 0) {
+      continue;
+    }
+    entries.sort((left, right) => left.timeSeconds - right.timeSeconds);
+    let limitedEntries = entries;
+    if (entries.length > EFFECT_TAIL_MAX_EVENTS) {
+      limitedEntries = entries.slice(entries.length - EFFECT_TAIL_MAX_EVENTS);
+      console.warn('Ograniczono liczbę zdarzeń w historii ogonów efektów.');
+    }
+    let latest = orbitCandidates[0];
+    for (const candidate of orbitCandidates) {
+      if (candidate.event.at >= latest.event.at) {
+        latest = candidate;
+      }
+    }
+    plans.push({
+      orbit: window.orbit,
+      historyStartCycle: window.historyStartCycle,
+      historyDurationSeconds,
+      tailSeconds: window.tailSeconds,
+      entries: limitedEntries,
+      baseProfile: latest.profile,
+    });
+  }
+  return plans;
+}
+
+function extractEffectTailBuffer(
+  rendered: AudioBuffer,
+  plan: OrbitHistoryPlan,
+  profile: OrbitEffectProfile,
+  liveContext: AudioContext,
+  cps: number,
+  atCycle: number,
+): PreparedEffectTail | null {
+  const sampleRate = rendered.sampleRate || liveContext.sampleRate;
+  if (!(sampleRate > 0)) {
+    return null;
+  }
+  const startFrame = Math.round(plan.historyDurationSeconds * sampleRate);
+  if (startFrame >= rendered.length) {
+    return null;
+  }
+  const maxFrames = Math.min(
+    rendered.length - startFrame,
+    Math.ceil(plan.tailSeconds * sampleRate),
+  );
+  if (!(maxFrames > 0)) {
+    return null;
+  }
+  const left = rendered.getChannelData(0);
+  const right = rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : left;
+  let lastFrame = -1;
+  for (let frame = maxFrames - 1; frame >= 0; frame -= 1) {
+    const index = startFrame + frame;
+    if (
+      Math.abs(left[index]) > EFFECT_TAIL_SILENCE_THRESHOLD ||
+      Math.abs(right[index]) > EFFECT_TAIL_SILENCE_THRESHOLD
+    ) {
+      lastFrame = frame;
+      break;
+    }
+  }
+  if (lastFrame < 0) {
+    return null;
+  }
+  const frames = lastFrame + 1;
+  const buffer = liveContext.createBuffer(2, frames, sampleRate);
+  const outLeft = buffer.getChannelData(0);
+  const outRight = buffer.getChannelData(1);
+  outLeft.set(left.subarray(startFrame, startFrame + frames));
+  outRight.set(right.subarray(startFrame, startFrame + frames));
+  if (frames > 1) {
+    const fadeInFrames = Math.min(
+      frames,
+      Math.max(1, Math.round(EFFECT_TAIL_FADE_IN_SECONDS * sampleRate)),
+    );
+    for (let frame = 0; frame < fadeInFrames; frame += 1) {
+      const gain = frame / fadeInFrames;
+      outLeft[frame] *= gain;
+      outRight[frame] *= gain;
+    }
+    const fadeOutFrames = Math.min(
+      frames,
+      Math.max(1, Math.round(EFFECT_TAIL_FADE_OUT_SECONDS * sampleRate)),
+    );
+    for (let frame = 0; frame < fadeOutFrames; frame += 1) {
+      const gain = frame / fadeOutFrames;
+      const index = frames - 1 - frame;
+      outLeft[index] *= gain;
+      outRight[index] *= gain;
+    }
+  }
+  const tailSeconds = frames / sampleRate;
+  const holdCycles = Math.max(tailSeconds * cps, RETRIGGER_MIN_HOLD_CYCLES);
+  return {
+    orbit: plan.orbit,
+    buffer,
+    tailSeconds,
+    holdCycles,
+    audibleEndCycles: atCycle + holdCycles,
+    profile,
+  };
+}
+
+async function renderOrbitHistorySandbox(
+  plan: OrbitHistoryPlan,
+  liveContext: AudioContext,
+  cps: number,
+  atCycle: number,
+  isCancelled?: () => boolean,
+): Promise<PreparedEffectTail | null> {
+  const sampleRate = liveContext.sampleRate;
+  if (!(sampleRate > 0)) {
+    return null;
+  }
+  const frames = Math.ceil(
+    (plan.historyDurationSeconds + plan.tailSeconds) * sampleRate,
+  );
+  if (!(frames > 0)) {
+    return null;
+  }
+  const offline = new OfflineAudioContext(2, frames, sampleRate);
+  const offlineLike = offline as OfflineContextLike;
+  try {
+    Object.defineProperty(offline, 'close', {
+      configurable: true,
+      writable: true,
+      value: () => Promise.resolve(),
+    });
+  } catch {
+    void 0;
+  }
+  const savedController = getSuperdoughAudioController();
+  const originalCloseDescriptor = Object.getOwnPropertyDescriptor(liveContext, 'close');
+  let patchedClose = false;
+  let swapped = false;
+  try {
+    Object.defineProperty(liveContext, 'close', {
+      configurable: true,
+      writable: true,
+      value: () => Promise.resolve(),
+    });
+    patchedClose = true;
+    setAudioContext(offline);
+    swapped = true;
+    setMaxPolyphony(Math.max(DEFAULT_MAX_POLYPHONY, EFFECT_TAIL_MAX_EVENTS * 4));
+    const controller = new EffectHistoryController(
+      offlineLike,
+      plan.historyDurationSeconds,
+    );
+    setSuperdoughAudioController(controller as unknown as AudioControllerLike);
+    for (const entry of plan.entries) {
+      if (isCancelled?.()) {
+        return null;
+      }
+      await superdough(entry.value, entry.timeSeconds, entry.durationSeconds, cps, entry.cycle);
+      const scheduledOrbit = controller.nodes[plan.orbit];
+      if (scheduledOrbit?.reverbNode) {
+        const ready = await scheduledOrbit.waitForReverb(isCancelled);
+        if (!ready) {
+          if (isCancelled?.()) {
+            return null;
+          }
+          throw new Error('Pogłos nie zdążył zostać wygenerowany przed renderem historii.');
+        }
+      }
+    }
+    if (isCancelled?.()) {
+      return null;
+    }
+    const orbit = controller.nodes[plan.orbit];
+    if (isCancelled?.()) {
+      return null;
+    }
+    const rendered = await offline.startRendering();
+    if (isCancelled?.()) {
+      return null;
+    }
+    const profile =
+      orbit?.buildEffectiveProfile(plan.baseProfile) ?? plan.baseProfile;
+    return extractEffectTailBuffer(rendered, plan, profile, liveContext, cps, atCycle);
+  } finally {
+    setMaxPolyphony(DEFAULT_MAX_POLYPHONY);
+    if (swapped) {
+      try {
+        setAudioContext(liveContext);
+      } catch (error) {
+        console.warn('Nie udało się przywrócić kontekstu audio po renderze ogona', error);
+      }
+    }
+    try {
+      setSuperdoughAudioController(savedController);
+    } catch (error) {
+      console.warn('Nie udało się przywrócić kontrolera audio po renderze ogona', error);
+    }
+    if (patchedClose) {
+      try {
+        if (originalCloseDescriptor) {
+          Object.defineProperty(liveContext, 'close', originalCloseDescriptor);
+        } else {
+          delete (liveContext as { close?: unknown }).close;
+        }
+      } catch (error) {
+        console.warn('Nie udało się przywrócić metody close kontekstu audio', error);
+      }
+    }
+  }
+}
+
+async function renderEffectTailsGlobal(
+  pattern: unknown,
+  options: EffectTailRenderOptions,
+): Promise<PreparedEffectTail[]> {
+  const { cps, atCycle, isCancelled } = options;
+  if (
+    typeof OfflineAudioContext === 'undefined' ||
+    !Number.isFinite(cps) ||
+    cps <= 0 ||
+    !Number.isFinite(atCycle) ||
+    atCycle <= 0 ||
+    isCancelled?.()
+  ) {
+    return [];
+  }
+  await waitForEffectRender();
+  if (isCancelled?.()) {
+    return [];
+  }
+  const liveContext = getLiveAudioContext();
+  if (!(liveContext?.sampleRate > 0)) {
+    return [];
+  }
+  let plans: OrbitHistoryPlan[];
+  try {
+    plans = await buildOrbitHistoryPlans(pattern, cps, atCycle, isCancelled);
+  } catch (error) {
+    console.warn('Nie udało się przygotować historii ogonów efektów', error);
+    return [];
+  }
+  if (plans.length === 0 || isCancelled?.()) {
+    return [];
+  }
+
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  activeEffectRender = gate;
+  const tails: PreparedEffectTail[] = [];
+  try {
+    for (const plan of plans) {
+      if (isCancelled?.()) {
+        break;
+      }
+      try {
+        const tail = await renderOrbitHistorySandbox(
+          plan,
+          liveContext,
+          cps,
+          atCycle,
+          isCancelled,
+        );
+        if (tail) {
+          tails.push(tail);
+        }
+      } catch (error) {
+        if (isCancelled?.()) {
+          break;
+        }
+        console.warn(
+          `Nie udało się odtworzyć historii ogona efektu dla orbity ${plan.orbit}`,
+          error,
+        );
+      }
+    }
+    return tails;
+  } finally {
+    release();
+    if (activeEffectRender === gate) {
+      activeEffectRender = null;
+    }
+  }
+}
+
+function fadeAndDisposeOrbit(orbit: AudioOrbitLike, context: AudioContext): void {
+  try {
+    const now = context.currentTime;
+    const gain = orbit.output?.gain;
+    if (gain) {
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(gain.value, now);
+      gain.linearRampToValueAtTime(0, now + ORBIT_RESET_FADE_SECONDS);
+    }
+  } catch (error) {
+    console.warn('Nie udało się wyciszyć starej orbity', error);
+  }
+  setTimeout(
+    () => {
+      try {
+        orbit.output.disconnect();
+      } catch {
+        void 0;
+      }
+      try {
+        orbit.disconnect();
+      } catch {
+        void 0;
+      }
+    },
+    Math.round(ORBIT_RESET_FADE_SECONDS * 1000) + 30,
+  );
+}
+
+function resetOrbitEffectsGlobal(profiles?: readonly OrbitEffectProfile[]): void {
+  if (activeEffectRender) {
+    return;
+  }
+  try {
+    const context = getLiveAudioContext();
+    const controller = getSuperdoughAudioController();
+    const oldOrbits: AudioOrbitLike[] = [];
+    for (const key of Object.keys(controller.nodes)) {
+      const orbitNumber = Number(key);
+      if (!Number.isFinite(orbitNumber) || orbitNumber >= nextScrubOrbit) {
+        continue;
+      }
+      const orbit = controller.nodes[orbitNumber];
+      delete controller.nodes[orbitNumber];
+      if (orbit) {
+        oldOrbits.push(orbit);
+      }
+    }
+    for (const orbit of oldOrbits) {
+      fadeAndDisposeOrbit(orbit, context);
+    }
+    if (!profiles?.length) {
+      return;
+    }
+    for (const profile of profiles) {
+      if (!profile || !Number.isFinite(profile.orbit) || profile.orbit >= nextScrubOrbit) {
+        continue;
+      }
+      try {
+        const orbit = controller.getOrbit(profile.orbit, [0, 1]) as unknown as {
+          getReverb?: (
+            duration?: number,
+            fade?: number,
+            lp?: number,
+            dim?: number,
+            ir?: AudioBuffer,
+            irspeed?: number,
+            irbegin?: number,
+          ) => ReverbNodeLike;
+        };
+        if (profile.hasRoom && profile.roomIrBuffer && typeof orbit.getReverb === 'function') {
+          if (profile.customIr) {
+            orbit.getReverb(
+              profile.roomDuration,
+              profile.roomFade,
+              profile.roomLp,
+              profile.roomDim,
+              profile.roomIrBuffer,
+              profile.roomIrSpeed,
+              profile.roomIrBegin,
+            );
+          } else {
+            const fullDuration = Math.max(
+              profile.roomIrBuffer.duration,
+              profile.roomDuration ?? 2,
+            );
+            const node = orbit.getReverb(
+              fullDuration,
+              profile.roomFade,
+              profile.roomLp,
+              profile.roomDim,
+              profile.roomIrBuffer,
+              profile.roomIrSpeed,
+              profile.roomIrBegin,
+            );
+            node.duration = profile.roomDuration;
+            node.ir = undefined;
+          }
+        }
+      } catch (error) {
+        console.warn(`Nie udało się przygotować świeżej orbity ${profile.orbit}`, error);
+      }
+    }
+  } catch (error) {
+    console.warn('Nie udało się wyczyścić pamięci orbit', error);
+  }
+}
+
+function removeEffectTailVoice(voice: EffectTailVoice): void {
+  const index = effectTailVoices.indexOf(voice);
+  if (index >= 0) {
+    effectTailVoices.splice(index, 1);
+  }
+}
+
+function ensureEffectTailSoundRegistered(): void {
+  if (effectTailSoundRegistered) {
+    return;
+  }
+  try {
+    if (!getSound(EFFECT_TAIL_SOUND_KEY)) {
+      registerSound(
+        EFFECT_TAIL_SOUND_KEY,
+        async (time, value, onEnded) => {
+          const rawSpec = value.__effectTailSpec;
+          const spec =
+            rawSpec && typeof rawSpec === 'object'
+              ? (rawSpec as EffectTailSoundSpec)
+              : undefined;
+          if (!spec?.buffer || !(spec.buffer.duration > 0) || !Number.isFinite(time)) {
+            return undefined;
+          }
+          const context = getLiveAudioContext();
+          const source = context.createBufferSource();
+          source.buffer = spec.buffer;
+          const gain = context.createGain();
+          gain.gain.value = 1;
+          const voice: EffectTailVoice = { source, gain, context };
+          effectTailVoices.push(voice);
+          let cleaned = false;
+          const cleanup = () => {
+            if (cleaned) {
+              return;
+            }
+            cleaned = true;
+            removeEffectTailVoice(voice);
+            try {
+              source.disconnect();
+            } catch {
+              void 0;
+            }
+            try {
+              gain.disconnect();
+            } catch {
+              void 0;
+            }
+            onEnded();
+          };
+          source.connect(gain);
+          onceEnded(source, cleanup);
+          source.start(time, 0, Math.max(0.001, spec.buffer.duration));
+          const stop = (endTime?: number) => {
+            try {
+              source.stop(endTime);
+            } catch {
+              void 0;
+            }
+          };
+          return { node: gain, nodes: { source: [source] }, stop };
+        },
+        EFFECT_TAIL_SOUND_DATA,
+      );
+    }
+    effectTailSoundRegistered = true;
+  } catch (error) {
+    console.warn('Nie udało się zarejestrować źródła ogona efektu', error);
+  }
+}
+
+function stopEffectTailsGlobal(): void {
+  const voices = effectTailVoices;
+  effectTailVoices = [];
+  for (const voice of voices) {
+    try {
+      const now = voice.context.currentTime;
+      voice.gain.gain.cancelScheduledValues(now);
+      voice.gain.gain.setValueAtTime(voice.gain.gain.value, now);
+      voice.gain.gain.linearRampToValueAtTime(0, now + EFFECT_TAIL_VOICE_FADE_SECONDS);
+      voice.source.stop(now + EFFECT_TAIL_VOICE_FADE_SECONDS + 0.005);
+    } catch {
+      void 0;
+    }
+    setTimeout(
+      () => {
+        try {
+          voice.source.disconnect();
+        } catch {
+          void 0;
+        }
+        try {
+          voice.gain.disconnect();
+        } catch {
+          void 0;
+        }
+      },
+      Math.round((EFFECT_TAIL_VOICE_FADE_SECONDS + 0.02) * 1000),
+    );
+  }
 }
 
 function applyRetriggerEnvelope(
@@ -531,6 +1611,7 @@ async function prepareEventSliceGlobal(
   event: PatternEvent,
   options: RetriggerOptions,
 ): Promise<PreparedEventSlice | null> {
+  await waitForEffectRender();
   try {
     if (
       !event ||
@@ -695,7 +1776,7 @@ async function prepareEventSliceGlobal(
 
 function createScrubVoice(): ScrubVoice | null {
   try {
-    const context = getAudioContext();
+    const context = getLiveAudioContext();
     if (context.state === 'suspended') {
       void context.resume().catch((error) => {
         console.warn('Nie udało się wznowić kontekstu audio dla scrubu', error);
@@ -712,7 +1793,7 @@ function createScrubVoice(): ScrubVoice | null {
     });
     orbit.output.connect(gain);
     gain.connect(context.destination);
-    return { orbitNumber, orbit, gain };
+    return { orbitNumber, orbit, gain, context, controller };
   } catch (error) {
     console.warn('Nie udało się utworzyć głosu scrubu', error);
     return null;
@@ -721,7 +1802,7 @@ function createScrubVoice(): ScrubVoice | null {
 
 function fadeAndDisposeScrubVoice(voice: ScrubVoice): void {
   try {
-    const context = getAudioContext();
+    const context = voice.context;
     const now = context.currentTime;
     const fadeSeconds = SCRUB_BUS_FADE_MS / 1000;
     voice.gain.gain.cancelScheduledValues(now);
@@ -748,8 +1829,7 @@ function fadeAndDisposeScrubVoice(voice: ScrubVoice): void {
         void 0;
       }
       try {
-        const controller = getSuperdoughAudioController();
-        delete controller.nodes[voice.orbitNumber];
+        delete voice.controller.nodes[voice.orbitNumber];
       } catch {
         void 0;
       }
@@ -767,7 +1847,7 @@ function stopScrubVoices(): void {
 }
 
 function beginScrubBusGlobal(): number {
-  const context = getAudioContext();
+  const context = getLiveAudioContext();
   if (context.state === 'suspended') {
     void context.resume().catch((error) => {
       console.warn('Nie udało się wznowić kontekstu audio dla scrubu', error);
@@ -789,10 +1869,11 @@ function endScrubBusGlobal(): void {
   stopScrubVoices();
 }
 
-function playEventSliceGlobal(
+async function playEventSliceGlobal(
   slice: PreparedEventSlice,
   options: RetriggerOptions,
 ): Promise<unknown> {
+  await waitForEffectRender();
   if (
     !scrubActive ||
     !slice ||
@@ -801,11 +1882,11 @@ function playEventSliceGlobal(
     !Number.isFinite(slice.holdCycles) ||
     slice.holdCycles <= 0
   ) {
-    return Promise.resolve();
+    return undefined;
   }
   const voice = createScrubVoice();
   if (!voice) {
-    return Promise.resolve();
+    return undefined;
   }
   stopScrubVoices();
   scrubVoices.push(voice);
@@ -815,7 +1896,7 @@ function playEventSliceGlobal(
     value.room = 0;
     value.delay = 0;
   }
-  const context = getAudioContext();
+  const context = voice.context;
   const targetTime = context.currentTime + Math.max(0, options.leadSeconds ?? SCRUB_LEAD_SECONDS);
   const durationSeconds = Math.max(slice.holdCycles / options.cps, 0.001);
   return superdough(
@@ -867,6 +1948,7 @@ function initRuntime(options: StrudelInitOptions = {}): Promise<unknown> {
   // instance, and webaudioRepl does exactly that when no context is passed. A fresh
   // context avoids the close (fixed upstream after 1.4.0).
   const context = audioContext ?? new AudioContext();
+  liveAudioContext = context;
   repl = webaudioRepl({ ...replOptions, audioContext: context, transpiler });
   setTime(() => requireRepl().scheduler.now());
   setClockTime(() => requireRepl().scheduler.getTime());
@@ -886,6 +1968,7 @@ function initRuntime(options: StrudelInitOptions = {}): Promise<unknown> {
     });
     await prebake?.();
     ensureRetriggerSoundRegistered();
+    ensureEffectTailSoundRegistered();
     return repl;
   })();
   return initDone;
@@ -896,8 +1979,8 @@ export const strudelRuntime: StrudelRuntime = {
   initStrudel: (options) => initRuntime(options),
   evaluate: (code, autoplay = true) => requireRepl().evaluate(code, autoplay),
   evaluatePattern: (code) => evaluatePatternGlobal(code),
-  timelinePattern: (clips, totalLength, startCycle = 0, catchUp) =>
-    timelinePatternGlobal(clips, totalLength, startCycle, catchUp),
+  timelinePattern: (clips, totalLength, startCycle = 0, catchUp, effectTails) =>
+    timelinePatternGlobal(clips, totalLength, startCycle, catchUp, effectTails),
   playPattern: (pattern) => playPatternGlobal(pattern),
   currentCycle: () => currentCycleGlobal(),
   hush: () => hushGlobal(),
@@ -907,6 +1990,9 @@ export const strudelRuntime: StrudelRuntime = {
     queryEventsGlobal(pattern, fromCycle, toCycle, cps),
   prepareEventSlice: (event, options) => prepareEventSliceGlobal(event, options),
   playEventSlice: (slice, options) => playEventSliceGlobal(slice, options),
+  renderEffectTails: (pattern, options) => renderEffectTailsGlobal(pattern, options),
+  resetOrbitEffects: (profiles) => resetOrbitEffectsGlobal(profiles),
+  stopEffectTails: () => stopEffectTailsGlobal(),
   beginScrubBus: () => beginScrubBusGlobal(),
   stopScrubSlice: () => stopScrubSliceGlobal(),
   endScrubBus: () => endScrubBusGlobal(),

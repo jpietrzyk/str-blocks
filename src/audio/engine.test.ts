@@ -8,12 +8,13 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   const evaluate = vi.fn<StrudelRuntime['evaluate']>(async () => undefined);
   const evaluatePattern = vi.fn<StrudelRuntime['evaluatePattern']>(async (code) => ({ patternFor: code }));
   const timelinePattern = vi.fn<StrudelRuntime['timelinePattern']>(
-    (clips, totalLength, startCycle = 0, catchUp) => ({
+    (clips, totalLength, startCycle = 0, catchUp, effectTails) => ({
       timeline: {
         clips,
         totalLength,
         startCycle,
         ...(catchUp ? { catchUp } : {}),
+        ...(effectTails ? { effectTails } : {}),
       },
     }),
   );
@@ -24,6 +25,9 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   const queryEvents = vi.fn<StrudelRuntime['queryEvents']>(() => []);
   const prepareEventSlice = vi.fn<StrudelRuntime['prepareEventSlice']>(async () => null);
   const playEventSlice = vi.fn<StrudelRuntime['playEventSlice']>(async () => undefined);
+  const renderEffectTails = vi.fn<StrudelRuntime['renderEffectTails']>(async () => []);
+  const resetOrbitEffects = vi.fn<StrudelRuntime['resetOrbitEffects']>();
+  const stopEffectTails = vi.fn<StrudelRuntime['stopEffectTails']>();
   const beginScrubBus = vi.fn<StrudelRuntime['beginScrubBus']>(() => 1);
   const stopScrubSlice = vi.fn<StrudelRuntime['stopScrubSlice']>();
   const endScrubBus = vi.fn<StrudelRuntime['endScrubBus']>();
@@ -45,6 +49,9 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     queryEvents,
     prepareEventSlice,
     playEventSlice,
+    renderEffectTails,
+    resetOrbitEffects,
+    stopEffectTails,
     beginScrubBus,
     stopScrubSlice,
     endScrubBus,
@@ -62,6 +69,9 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     queryEvents: runtime.queryEvents as typeof queryEvents,
     prepareEventSlice: runtime.prepareEventSlice as typeof prepareEventSlice,
     playEventSlice: runtime.playEventSlice as typeof playEventSlice,
+    renderEffectTails: runtime.renderEffectTails as typeof renderEffectTails,
+    resetOrbitEffects: runtime.resetOrbitEffects as typeof resetOrbitEffects,
+    stopEffectTails: runtime.stopEffectTails as typeof stopEffectTails,
     beginScrubBus: runtime.beginScrubBus as typeof beginScrubBus,
     stopScrubSlice: runtime.stopScrubSlice as typeof stopScrubSlice,
     endScrubBus: runtime.endScrubBus as typeof endScrubBus,
@@ -623,6 +633,137 @@ describe('AudioEngine', () => {
 
       expect(await starting).toEqual({ ok: true });
       expect(fake.playPattern).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('historia ogonów efektów', () => {
+    const plan = {
+      cpm: 30,
+      blocks: [{ id: 'pad', name: 'Pad', code: 'note("c3").room(0.8)' }],
+      clips: [{ start: 0, length: 6, blockIds: ['pad'] }],
+      totalLength: 6,
+    };
+    const profile = {
+      orbit: 1,
+      hasDelay: true,
+      delaySeconds: 0.5,
+      delayFeedback: 0.5,
+      hasRoom: true,
+      reverbSeconds: 3,
+    };
+    const tail = {
+      orbit: 1,
+      buffer: { duration: 2 } as AudioBuffer,
+      tailSeconds: 2,
+      holdCycles: 1,
+      audibleEndCycles: 3,
+      profile,
+    };
+
+    it('przygotowuje ogony przy starcie z cyklu, przekazuje je do timeline i resetuje orbity', async () => {
+      const fake = createFakeRuntime();
+      fake.renderEffectTails.mockResolvedValue([tail]);
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      expect(await engine.playTrack(plan, { startCycle: 2 })).toEqual({ ok: true });
+
+      expect(fake.renderEffectTails).toHaveBeenCalledWith(expect.anything(), {
+        cps: 0.5,
+        atCycle: 2,
+        isCancelled: expect.any(Function),
+      });
+      const runtimeClips = [
+        { start: 0, length: 6, patterns: [{ patternFor: 'note("c3").room(0.8)' }] },
+      ];
+      expect(fake.timelinePattern).toHaveBeenCalledWith(runtimeClips, 6, 2, [], [tail]);
+      expect(fake.resetOrbitEffects).toHaveBeenCalledWith([profile]);
+      expect(fake.resetOrbitEffects.mock.invocationCallOrder[0]).toBeLessThan(
+        fake.playPattern.mock.invocationCallOrder[0],
+      );
+      expect(fake.playPattern).toHaveBeenCalledWith({
+        timeline: expect.objectContaining({ startCycle: 2, effectTails: [tail] }),
+      });
+    });
+
+    it('nie renderuje historii dla cyklu 0, ale czyści starą pamięć orbit', async () => {
+      const fake = createFakeRuntime();
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      expect(await engine.playTrack(plan)).toEqual({ ok: true });
+
+      expect(fake.renderEffectTails).not.toHaveBeenCalled();
+      expect(fake.resetOrbitEffects).toHaveBeenCalledWith([]);
+      expect(fake.timelinePattern).toHaveBeenCalledWith(expect.any(Array), 6, 0);
+    });
+
+    it('przy błędzie renderu historii startuje z zachowaniem planu 06', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const fake = createFakeRuntime();
+      fake.renderEffectTails.mockRejectedValue(new Error('brak offline audio'));
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      expect(await engine.playTrack(plan, { startCycle: 2 })).toEqual({ ok: true });
+
+      expect(fake.timelinePattern).toHaveBeenCalledWith(expect.any(Array), 6, 2);
+      expect(fake.playPattern).toHaveBeenCalledTimes(1);
+      expect(fake.resetOrbitEffects).toHaveBeenCalledWith([]);
+      warn.mockRestore();
+    });
+
+    it('seek przygotowuje nowe ogony bez rekompilacji i resetuje orbity', async () => {
+      const fake = createFakeRuntime();
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      await engine.playTrack(plan);
+      fake.renderEffectTails.mockClear();
+      fake.resetOrbitEffects.mockClear();
+      fake.timelinePattern.mockClear();
+      fake.playPattern.mockClear();
+      fake.renderEffectTails.mockResolvedValue([tail]);
+
+      expect(await engine.seekTrack(3)).toEqual({ ok: true });
+
+      expect(fake.renderEffectTails).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ cps: 0.5, atCycle: 3 }),
+      );
+      expect(fake.resetOrbitEffects).toHaveBeenCalledWith([profile]);
+      expect(fake.timelinePattern).toHaveBeenCalledWith(expect.any(Array), 6, 3, [], [tail]);
+      expect(fake.playPattern).toHaveBeenCalledTimes(1);
+    });
+
+    it('Stop w trakcie renderu historii nie uruchamia transportu ani nie zostawia ogonów', async () => {
+      let finishRender: (value: typeof tail[]) => void = () => {};
+      const fake = createFakeRuntime();
+      fake.renderEffectTails.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishRender = resolve;
+          }),
+      );
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      const starting = engine.playTrack(plan, { startCycle: 2 });
+      await vi.waitFor(() => expect(fake.renderEffectTails).toHaveBeenCalledTimes(1));
+      engine.stop();
+      finishRender([tail]);
+
+      expect(await starting).toEqual({ ok: true });
+      expect(fake.playPattern).not.toHaveBeenCalled();
+      expect(fake.resetOrbitEffects).not.toHaveBeenCalledWith([profile]);
+      expect(fake.stopEffectTails).toHaveBeenCalled();
+    });
+
+    it('scrub nie renderuje historii, ale zatrzymuje stare ogony i czyści orbity', async () => {
+      const fake = createFakeRuntime();
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      await engine.preload();
+
+      expect(await engine.beginScrub(plan, 2)).toEqual({ ok: true });
+
+      expect(fake.renderEffectTails).not.toHaveBeenCalled();
+      expect(fake.stopEffectTails).toHaveBeenCalled();
+      expect(fake.resetOrbitEffects).toHaveBeenCalledWith();
+      engine.endScrub();
     });
   });
 

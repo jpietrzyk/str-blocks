@@ -482,6 +482,38 @@ describe('App', () => {
     expect(bass).toHaveAttribute('aria-current', 'true');
   });
 
+  it('pokazuje Uruchamianie podczas seeku i wraca do gry po odpowiedzi', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    let finishSeek: (result: { ok: boolean; error?: string }) => void = () => {};
+    engineMocks.seekTrack.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSeek = resolve;
+        }),
+    );
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await user.click(await screen.findByRole('button', { name: '▶ Zagraj' }));
+    await screen.findByText(/Gra:/);
+
+    const seekInput = screen.getByLabelText('Start / szukaj (cykl)');
+    await user.clear(seekInput);
+    await user.type(seekInput, '3');
+    await user.click(screen.getByRole('button', { name: 'Przejdź' }));
+
+    expect(await screen.findByText('Uruchamianie...')).toBeInTheDocument();
+    const playerBar = document.querySelector('.player-bar') as HTMLElement;
+    expect(within(playerBar).getByRole('button', { name: '■ Stop' })).toBeEnabled();
+
+    finishSeek({ ok: true });
+    await waitFor(() => expect(screen.getByText(/Gra:/)).toBeInTheDocument());
+    expect(screen.getByText('cykl 3 / 4')).toBeInTheDocument();
+  });
+
   it('waliduje cykl startu i blokuje odtwarzanie przy błędnej wartości', async () => {
     const user = userEvent.setup();
     const trackSource = [

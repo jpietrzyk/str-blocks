@@ -22,6 +22,7 @@ import type {
   PlayOptions,
   PlayResult,
   PlayTrackOptions,
+  PreparedEffectTail,
   PreparedEventSlice,
   ScrubEvent,
   StrudelRuntime,
@@ -269,6 +270,7 @@ export class AudioEngine {
     this.trackSession = null;
     this.preparedTrack = null;
     this.hush();
+    this.resetOrbitEffects();
     try {
       if (options.cpm !== undefined) {
         await strudel.evaluate(`setcps(${cpmToCps(options.cpm)})`, false);
@@ -352,10 +354,23 @@ export class AudioEngine {
       if (token !== this.playToken) {
         return { ok: true };
       }
-      const pattern =
-        catchUp.length > 0
-          ? strudel.timelinePattern(prepared.clips, prepared.totalLength, startCycle, catchUp)
-          : strudel.timelinePattern(prepared.clips, prepared.totalLength, startCycle);
+      const effectTails = await this.prepareEffectTails(
+        prepared,
+        startCycle,
+        () => token !== this.playToken,
+      );
+      if (token !== this.playToken) {
+        this.resetOrbitEffects();
+        return { ok: true };
+      }
+      const pattern = this.buildTimelinePattern(
+        strudel,
+        prepared,
+        startCycle,
+        catchUp,
+        effectTails,
+      );
+      this.resetOrbitEffects(effectTails.map((tail) => tail.profile));
       await strudel.playPattern(pattern);
       if (token !== this.playToken) {
         this.hush();
@@ -394,19 +409,23 @@ export class AudioEngine {
       if (token !== this.playToken) {
         return { ok: true };
       }
-      const pattern =
-        catchUp.length > 0
-          ? strudel.timelinePattern(
-              session.prepared.clips,
-              session.prepared.totalLength,
-              cycle,
-              catchUp,
-            )
-          : strudel.timelinePattern(
-              session.prepared.clips,
-              session.prepared.totalLength,
-              cycle,
-            );
+      const effectTails = await this.prepareEffectTails(
+        session.prepared,
+        cycle,
+        () => token !== this.playToken,
+      );
+      if (token !== this.playToken) {
+        this.resetOrbitEffects();
+        return { ok: true };
+      }
+      const pattern = this.buildTimelinePattern(
+        strudel,
+        session.prepared,
+        cycle,
+        catchUp,
+        effectTails,
+      );
+      this.resetOrbitEffects(effectTails.map((tail) => tail.profile));
       await strudel.playPattern(pattern);
       if (token !== this.playToken) {
         this.hush();
@@ -475,6 +494,7 @@ export class AudioEngine {
     }
     scrub.prepared = prepared;
     scrub.ready = true;
+    this.resetOrbitEffects();
     try {
       strudel.beginScrubBus();
     } catch (error) {
@@ -608,6 +628,78 @@ export class AudioEngine {
       }
     }
     return slices;
+  }
+
+  private async prepareEffectTails(
+    prepared: PreparedTrack,
+    cycle: number,
+    isCancelled: () => boolean,
+  ): Promise<PreparedEffectTail[]> {
+    if (!Number.isInteger(cycle) || cycle <= 0) {
+      return [];
+    }
+    const strudel = this.strudel;
+    if (!strudel) {
+      return [];
+    }
+    try {
+      const basePattern = this.basePatternFor(prepared, strudel);
+      const tails = await strudel.renderEffectTails(basePattern, {
+        cps: cpmToCps(prepared.cpm),
+        atCycle: cycle,
+        isCancelled,
+      });
+      if (isCancelled()) {
+        return [];
+      }
+      return Array.isArray(tails) ? tails : [];
+    } catch (error) {
+      console.warn('Nie udało się odtworzyć historii ogonów efektów', error);
+      return [];
+    }
+  }
+
+  private buildTimelinePattern(
+    strudel: StrudelRuntime,
+    prepared: PreparedTrack,
+    cycle: number,
+    catchUp: PreparedEventSlice[],
+    effectTails: PreparedEffectTail[],
+  ): unknown {
+    if (effectTails.length > 0) {
+      return strudel.timelinePattern(
+        prepared.clips,
+        prepared.totalLength,
+        cycle,
+        catchUp,
+        effectTails,
+      );
+    }
+    if (catchUp.length > 0) {
+      return strudel.timelinePattern(
+        prepared.clips,
+        prepared.totalLength,
+        cycle,
+        catchUp,
+      );
+    }
+    return strudel.timelinePattern(prepared.clips, prepared.totalLength, cycle);
+  }
+
+  private resetOrbitEffects(profiles?: readonly PreparedEffectTail['profile'][]): void {
+    const strudel = this.strudel;
+    if (!strudel) {
+      return;
+    }
+    try {
+      if (profiles) {
+        strudel.resetOrbitEffects(profiles);
+      } else {
+        strudel.resetOrbitEffects();
+      }
+    } catch (error) {
+      console.warn('Nie udało się wyczyścić pamięci orbit', error);
+    }
   }
 
   private async performScrubMove(
@@ -882,6 +974,11 @@ export class AudioEngine {
   private hush(): void {
     if (!this.strudel || !this.replReady) {
       return;
+    }
+    try {
+      this.strudel.stopEffectTails();
+    } catch (error) {
+      console.warn('Nie udało się zatrzymać ogonów efektów', error);
     }
     try {
       this.strudel.hush();
