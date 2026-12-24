@@ -753,10 +753,12 @@ export default function App() {
     }
     const requestId = ++playRequestRef.current;
     setPlayError(null);
+    setPlayBusy(true);
     const result = await audioEngine.seekTrack(cycle);
     if (requestId !== playRequestRef.current) {
       return;
     }
+    setPlayBusy(false);
     if (result.ok) {
       setPlaying((current) =>
         current && current.kind === 'track' && current.track
@@ -903,10 +905,12 @@ export default function App() {
   async function resumeTrackPlayback(cycle: number) {
     const requestId = ++playRequestRef.current;
     setPlayError(null);
+    setPlayBusy(true);
     const result = await audioEngine.seekTrack(cycle);
     if (requestId !== playRequestRef.current) {
       return;
     }
+    setPlayBusy(false);
     if (result.ok) {
       setPlaying((current) =>
         current && current.kind === 'track' && current.track
@@ -916,7 +920,6 @@ export default function App() {
     } else {
       audioEngine.stop();
       setPlaying(null);
-      setPlayBusy(false);
       setPlayError(result.error);
     }
   }

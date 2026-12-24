@@ -145,6 +145,45 @@ describe('timelinePattern', () => {
     ]);
   });
 
+  it('dokłada syntetyczny ogon efektu tylko w cyklu 0 i nie powtarza go w pętli', () => {
+    const buffer = { duration: 1.5 } as AudioBuffer;
+    const tail = {
+      orbit: 2,
+      buffer,
+      tailSeconds: 1.5,
+      holdCycles: 0.75,
+      audibleEndCycles: 2.75,
+      profile: {
+        orbit: 2,
+        hasDelay: false,
+        delaySeconds: 0,
+        delayFeedback: 0,
+        hasRoom: true,
+        reverbSeconds: 1.5,
+      },
+    };
+    const timeline = strudelRuntime.timelinePattern(
+      [{ start: 0, length: 4, patterns: [s('bd')] }],
+      4,
+      2,
+      undefined,
+      [tail],
+    );
+    const haps = (timeline as Queryable).queryArc(0, 8);
+    const tails = haps.filter((hap) => hap.value.s === '__str_blocks_effect_tail');
+    expect(tails).toHaveLength(1);
+    expect(tails[0]?.part.begin.valueOf()).toBe(0);
+    expect(tails[0]?.part.end.valueOf()).toBeCloseTo(0.75);
+    expect(tails[0]?.value).toMatchObject({
+      orbit: 2,
+      room: 0,
+      delay: 0,
+      postgain: 1,
+      gain: 1,
+      __effectTailSpec: { buffer },
+    });
+  });
+
   it('start z ostatniego cyklu i niepoprawne offsety', () => {
     const timeline = strudelRuntime.timelinePattern(
       [{ start: 1, length: 4, patterns: [s('bd sd').slow(2)] }],
