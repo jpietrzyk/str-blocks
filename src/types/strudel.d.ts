@@ -2,7 +2,8 @@ declare module '@strudel/core' {
   export interface PatternLike {
     compress(begin: unknown, end: unknown): PatternLike;
     slow(factor: number): PatternLike;
-    restartJoin(): unknown;
+    early(offset: unknown): PatternLike;
+    restartJoin(): PatternLike;
   }
   export const Pattern: { prototype: Record<string, unknown> };
   export const silence: unknown;
@@ -27,6 +28,7 @@ declare module '@strudel/webaudio' {
     stop(): void;
     setPattern(pattern: unknown, autostart?: boolean): Promise<unknown>;
     scheduler: {
+      started: boolean;
       now(): number;
       getTime(): number;
     };

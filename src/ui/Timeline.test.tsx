@@ -107,4 +107,172 @@ describe('Timeline', () => {
     expect(clips.find((clip) => clip.index === 1)?.invalid).toBe(true);
     expect(clips.find((clip) => clip.index === 2)?.invalid).toBe(false);
   });
+
+  it('rysuje playhead i podświetla wszystkie aktywne klipy, także zaznaczone', () => {
+    const { container } = render(
+      <Timeline
+        draft={draft()}
+        selectedIndex={0}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        playheadCycle={2.5}
+      />,
+    );
+
+    const playhead = container.querySelector('.timeline-playhead');
+    expect(playhead).toHaveStyle({ left: '100px' });
+    expect(screen.getByText('Pozycja: cykl 2 / 12')).toBeInTheDocument();
+
+    const intro = screen.getByRole('button', { name: 'Klip Intro (start 0, długość 4)' });
+    const lead = screen.getByRole('button', { name: 'Klip Lead (start 2, długość 2)' });
+    const drop = screen.getByRole('button', { name: 'Klip Drop (start 4, długość 8)' });
+
+    expect(intro).toHaveClass('active', 'selected');
+    expect(intro).toHaveAttribute('aria-current', 'true');
+    expect(lead).toHaveClass('active');
+    expect(lead).toHaveAttribute('aria-current', 'true');
+    expect(drop).not.toHaveClass('active');
+    expect(drop).not.toHaveAttribute('aria-current');
+  });
+
+  it('podświetla właściwe klipy na granicach i zawija playhead', () => {
+    const { container, rerender } = render(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        playheadCycle={4}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Klip Drop (start 4, długość 8)' })).toHaveClass('active');
+    expect(screen.getByRole('button', { name: 'Klip Intro (start 0, długość 4)' })).not.toHaveClass('active');
+    expect(screen.getByRole('button', { name: 'Klip Lead (start 2, długość 2)' })).not.toHaveClass('active');
+
+    rerender(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        playheadCycle={12}
+      />,
+    );
+    expect(container.querySelector('.timeline-playhead')).toHaveStyle({ left: '0px' });
+    expect(screen.getByRole('button', { name: 'Klip Intro (start 0, długość 4)' })).toHaveClass('active');
+  });
+
+  it('pokazuje znacznik startu i pozycję, gdy track nie gra', () => {
+    const { container } = render(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        startCycle={5}
+      />,
+    );
+
+    expect(container.querySelector('.timeline-start-marker')).toHaveStyle({ left: '200px' });
+    expect(container.querySelector('.timeline-playhead')).not.toBeInTheDocument();
+    expect(screen.getByText('Start: cykl 5 / 12')).toBeInTheDocument();
+  });
+
+  it('mapuje kliknięcie linijki lub pustego toru na cykl i ignoruje kliknięcia klipów', () => {
+    const onSeek = vi.fn();
+    const onSelect = vi.fn();
+    const { container } = render(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={onSelect}
+        onChangeClip={vi.fn()}
+        onSeek={onSeek}
+      />,
+    );
+    const canvas = container.querySelector('.timeline-canvas') as HTMLElement;
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+      x: 100,
+      y: 0,
+      left: 100,
+      top: 0,
+      right: 580,
+      bottom: 100,
+      width: 480,
+      height: 100,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.click(canvas, { clientX: 185 });
+    expect(onSeek).toHaveBeenLastCalledWith(2);
+    fireEvent.click(canvas, { clientX: 40 });
+    expect(onSeek).toHaveBeenLastCalledWith(0);
+    fireEvent.click(canvas, { clientX: 800 });
+    expect(onSeek).toHaveBeenLastCalledWith(11);
+
+    onSeek.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Klip Lead (start 2, długość 2)' }));
+    expect(onSelect).toHaveBeenCalledWith(1);
+    expect(onSeek).not.toHaveBeenCalled();
+  });
+
+  it('obsługuje klawiaturę linijki: strzałki, Shift, Home/End i Enter', () => {
+    const onSeek = vi.fn();
+    const onSeekPreview = vi.fn();
+    const { rerender } = render(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        startCycle={2}
+        onSeek={onSeek}
+        onSeekPreview={onSeekPreview}
+      />,
+    );
+    const ruler = screen.getByRole('slider', { name: 'Cel startu / pozycja seek' });
+
+    fireEvent.keyDown(ruler, { key: 'ArrowRight' });
+    expect(onSeek).toHaveBeenLastCalledWith(3);
+    fireEvent.keyDown(ruler, { key: 'ArrowRight', shiftKey: true });
+    expect(onSeek).toHaveBeenLastCalledWith(6);
+    fireEvent.keyDown(ruler, { key: 'Home' });
+    expect(onSeek).toHaveBeenLastCalledWith(0);
+    fireEvent.keyDown(ruler, { key: 'End' });
+    expect(onSeek).toHaveBeenLastCalledWith(11);
+    expect(onSeekPreview).not.toHaveBeenCalled();
+
+    onSeek.mockClear();
+    rerender(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        playheadCycle={1}
+        startCycle={2}
+        onSeek={onSeek}
+        onSeekPreview={onSeekPreview}
+      />,
+    );
+    fireEvent.keyDown(ruler, { key: 'ArrowRight' });
+    expect(onSeekPreview).toHaveBeenLastCalledWith(3);
+    expect(onSeek).not.toHaveBeenCalled();
+
+    rerender(
+      <Timeline
+        draft={draft()}
+        selectedIndex={null}
+        onSelect={vi.fn()}
+        onChangeClip={vi.fn()}
+        playheadCycle={1}
+        startCycle={3}
+        onSeek={onSeek}
+        onSeekPreview={onSeekPreview}
+      />,
+    );
+    fireEvent.keyDown(ruler, { key: 'Enter' });
+    expect(onSeek).toHaveBeenCalledWith(3);
+  });
 });

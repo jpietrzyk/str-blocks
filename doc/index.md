@@ -13,3 +13,4 @@ Pomysły i rozkminy
 - `doc/plans/01-mvp-block-library.md` - MVP: biblioteka bloków `.strudel.md` z odsłuchem solo (React + Vite + TypeScript + `@strudel/web`)
 - `doc/plans/02-track-arrangement.md` - składanie tracków z bloków: format `tracks/<id>.track.yaml`, sekcje, odsłuch arrangementu
 - `doc/plans/03-timeline.md` - timeline z dowolnym startem/stopem klipów, nakładanie sekcji, kompilacja przez `seqPLoop`
+- `doc/plans/04-playhead-seek-active-clip.md` - pozycja odtwarzania, seek/start od dowolnego cyklu i podświetlanie aktywnego klipu

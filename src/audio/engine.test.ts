@@ -6,10 +6,13 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   let capturedOptions: Parameters<StrudelRuntime['initStrudel']>[0];
   const evaluate = vi.fn<StrudelRuntime['evaluate']>(async () => undefined);
   const evaluatePattern = vi.fn<StrudelRuntime['evaluatePattern']>(async (code) => ({ patternFor: code }));
-  const timelinePattern = vi.fn<StrudelRuntime['timelinePattern']>((clips, totalLength) => ({
-    timeline: { clips, totalLength },
-  }));
+  const timelinePattern = vi.fn<StrudelRuntime['timelinePattern']>(
+    (clips, totalLength, startCycle = 0) => ({
+      timeline: { clips, totalLength, startCycle },
+    }),
+  );
   const playPattern = vi.fn<StrudelRuntime['playPattern']>(async () => undefined);
+  const currentCycle = vi.fn<StrudelRuntime['currentCycle']>(() => null);
   const hush = vi.fn<StrudelRuntime['hush']>();
   const initAudioOnFirstClick = vi.fn(async () => undefined);
   const initStrudel = vi.fn<StrudelRuntime['initStrudel']>(async (options) => {
@@ -23,6 +26,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     evaluatePattern,
     timelinePattern,
     playPattern,
+    currentCycle,
     hush,
     ...overrides,
   };
@@ -32,6 +36,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     evaluatePattern,
     timelinePattern,
     playPattern,
+    currentCycle,
     hush,
     initAudioOnFirstClick,
     initStrudel,
@@ -196,8 +201,10 @@ describe('AudioEngine', () => {
       { start: 0, length: 4, patterns: [{ patternFor: 's("bd")' }, { patternFor: 'note("c2")' }] },
       { start: 3, length: 3, patterns: [{ patternFor: 'note("c2")' }] },
     ];
-    expect(fake.timelinePattern).toHaveBeenCalledWith(runtimeClips, 6);
-    expect(fake.playPattern).toHaveBeenCalledWith({ timeline: { clips: runtimeClips, totalLength: 6 } });
+    expect(fake.timelinePattern).toHaveBeenCalledWith(runtimeClips, 6, 0);
+    expect(fake.playPattern).toHaveBeenCalledWith({
+      timeline: { clips: runtimeClips, totalLength: 6, startCycle: 0 },
+    });
     expect(fake.hush.mock.invocationCallOrder[0]).toBeLessThan(fake.evaluate.mock.invocationCallOrder[0]);
   });
 
@@ -225,6 +232,7 @@ describe('AudioEngine', () => {
         { start: 6, length: 2, patterns: [{ patternFor: 's("bd")' }] },
       ],
       8,
+      0,
     );
   });
 
@@ -291,5 +299,185 @@ describe('AudioEngine', () => {
 
     expect(await playPromise).toEqual({ ok: true });
     expect(fake.playPattern).not.toHaveBeenCalled();
+  });
+
+  it('playTrack startuje z wybranego cyklu i mapuje pozycję schedulera', async () => {
+    const fake = createFakeRuntime();
+    const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+    const plan = {
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [{ start: 0, length: 6, blockIds: ['drums'] }],
+      totalLength: 6,
+    };
+
+    const result = await engine.playTrack(plan, { startCycle: 4 });
+
+    expect(result).toEqual({ ok: true });
+    expect(fake.timelinePattern.mock.calls[0]?.[2]).toBe(4);
+    expect(fake.playPattern).toHaveBeenCalledWith({
+      timeline: {
+        clips: [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        totalLength: 6,
+        startCycle: 4,
+      },
+    });
+
+    fake.currentCycle.mockReturnValue(0);
+    expect(engine.getTrackPosition()).toEqual({ cycle: 4, totalLength: 6 });
+    fake.currentCycle.mockReturnValue(1.5);
+    expect(engine.getTrackPosition()).toEqual({ cycle: 5.5, totalLength: 6 });
+    fake.currentCycle.mockReturnValue(3);
+    expect(engine.getTrackPosition()).toEqual({ cycle: 1, totalLength: 6 });
+    fake.currentCycle.mockReturnValue(null);
+    expect(engine.getTrackPosition()).toBeNull();
+
+    engine.stop();
+    fake.currentCycle.mockReturnValue(1);
+    expect(engine.getTrackPosition()).toBeNull();
+  });
+
+  it('seekTrack korzysta ze skompilowanych patternów i aktualizuje pozycję', async () => {
+    const fake = createFakeRuntime();
+    const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+    const plan = {
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [{ start: 0, length: 6, blockIds: ['drums'] }],
+      totalLength: 6,
+    };
+    await engine.playTrack(plan);
+    fake.evaluate.mockClear();
+    fake.evaluatePattern.mockClear();
+    fake.timelinePattern.mockClear();
+    fake.playPattern.mockClear();
+
+    const result = await engine.seekTrack(3);
+
+    expect(result).toEqual({ ok: true });
+    expect(fake.evaluate).not.toHaveBeenCalled();
+    expect(fake.evaluatePattern).not.toHaveBeenCalled();
+    expect(fake.timelinePattern).toHaveBeenCalledWith(
+      [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+      6,
+      3,
+    );
+    expect(fake.playPattern).toHaveBeenCalledWith({
+      timeline: {
+        clips: [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        totalLength: 6,
+        startCycle: 3,
+      },
+    });
+
+    fake.currentCycle.mockReturnValue(0);
+    expect(engine.getTrackPosition()).toEqual({ cycle: 3, totalLength: 6 });
+    fake.currentCycle.mockReturnValue(4.5);
+    expect(engine.getTrackPosition()).toEqual({ cycle: 1.5, totalLength: 6 });
+  });
+
+  it('seekTrack waliduje zakres i wymaga aktywnej sesji', async () => {
+    const fake = createFakeRuntime();
+    const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+    const plan = {
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [{ start: 0, length: 6, blockIds: ['drums'] }],
+      totalLength: 6,
+    };
+
+    expect(await engine.seekTrack(2)).toEqual({
+      ok: false,
+      error: 'Brak aktywnego tracka do przewinięcia.',
+    });
+
+    await engine.playTrack(plan);
+    const timelineCalls = fake.timelinePattern.mock.calls.length;
+    const expected = {
+      ok: false,
+      error: 'Cykl startowy musi być liczbą całkowitą z zakresu 0..5.',
+    };
+
+    expect(await engine.seekTrack(6)).toEqual(expected);
+    expect(await engine.seekTrack(-1)).toEqual(expected);
+    expect(await engine.seekTrack(1.5)).toEqual(expected);
+    expect(fake.timelinePattern).toHaveBeenCalledTimes(timelineCalls);
+  });
+
+  it('nieudany seek zatrzymuje sesję i zwraca błąd', async () => {
+    const fake = createFakeRuntime();
+    const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+    const plan = {
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [{ start: 0, length: 6, blockIds: ['drums'] }],
+      totalLength: 6,
+    };
+    await engine.playTrack(plan);
+    fake.playPattern.mockRejectedValueOnce(new Error('seek failed'));
+
+    expect(await engine.seekTrack(2)).toEqual({ ok: false, error: 'seek failed' });
+    expect(engine.getTrackPosition()).toBeNull();
+    expect(await engine.seekTrack(2)).toEqual({
+      ok: false,
+      error: 'Brak aktywnego tracka do przewinięcia.',
+    });
+  });
+
+  it('przy szybkich seekach wygrywa ostatni', async () => {
+    const fake = createFakeRuntime();
+    const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+    const plan = {
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [{ start: 0, length: 6, blockIds: ['drums'] }],
+      totalLength: 6,
+    };
+    await engine.playTrack(plan);
+    fake.timelinePattern.mockClear();
+    fake.playPattern.mockClear();
+
+    const [first, second] = await Promise.all([engine.seekTrack(1), engine.seekTrack(4)]);
+
+    expect(first).toEqual({ ok: true });
+    expect(second).toEqual({ ok: true });
+    expect(fake.timelinePattern).toHaveBeenCalledTimes(1);
+    expect(fake.timelinePattern).toHaveBeenCalledWith(expect.any(Array), 6, 4);
+    expect(fake.playPattern).toHaveBeenCalledWith({
+      timeline: {
+        clips: [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        totalLength: 6,
+        startCycle: 4,
+      },
+    });
+  });
+
+  it('stop w trakcie seeka nie pozwala wznowić starej pozycji', async () => {
+    let finishPlay: () => void = () => {};
+    const fake = createFakeRuntime();
+    const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+    const plan = {
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [{ start: 0, length: 6, blockIds: ['drums'] }],
+      totalLength: 6,
+    };
+    await engine.playTrack(plan);
+    fake.playPattern.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishPlay = resolve;
+        }),
+    );
+
+    const seekPromise = engine.seekTrack(2);
+    await vi.waitFor(() => expect(fake.playPattern).toHaveBeenCalledTimes(1));
+    engine.stop();
+    const hushCallsAfterStop = fake.hush.mock.calls.length;
+    finishPlay();
+
+    expect(await seekPromise).toEqual({ ok: true });
+    expect(fake.hush.mock.calls.length).toBeGreaterThan(hushCallsAfterStop);
+    expect(engine.getTrackPosition()).toBeNull();
   });
 });

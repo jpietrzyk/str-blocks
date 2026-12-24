@@ -109,4 +109,64 @@ describe('timelinePattern', () => {
     expect(events(empty, 0, 2)).toEqual([]);
     expect(() => strudelRuntime.timelinePattern([], 0)).toThrow(/Długość timeline/);
   });
+
+  it('start od cyklu zachowuje fazę klipu i zawija pętlę', () => {
+    const pattern = s('bd sd').slow(2);
+    const timeline = strudelRuntime.timelinePattern(
+      [{ start: 1, length: 4, patterns: [pattern] }],
+      5,
+      2,
+    );
+
+    expect(events(timeline, 0, 10)).toEqual([
+      { begin: 0, end: 1, value: 'sd' },
+      { begin: 1, end: 2, value: 'bd' },
+      { begin: 2, end: 3, value: 'sd' },
+      { begin: 4, end: 5, value: 'bd' },
+      { begin: 5, end: 6, value: 'sd' },
+      { begin: 6, end: 7, value: 'bd' },
+      { begin: 7, end: 8, value: 'sd' },
+      { begin: 9, end: 10, value: 'bd' },
+    ]);
+  });
+
+  it('start w przerwie nie przesuwa początku klipu', () => {
+    const timeline = strudelRuntime.timelinePattern(
+      [{ start: 2, length: 2, patterns: [s('bd')] }],
+      4,
+      1,
+    );
+
+    expect(events(timeline, 0, 7)).toEqual([
+      { begin: 1, end: 2, value: 'bd' },
+      { begin: 2, end: 3, value: 'bd' },
+      { begin: 5, end: 6, value: 'bd' },
+      { begin: 6, end: 7, value: 'bd' },
+    ]);
+  });
+
+  it('start z ostatniego cyklu i niepoprawne offsety', () => {
+    const timeline = strudelRuntime.timelinePattern(
+      [{ start: 1, length: 4, patterns: [s('bd sd').slow(2)] }],
+      5,
+      4,
+    );
+
+    expect(events(timeline, 0, 6)).toEqual([
+      { begin: 0, end: 1, value: 'sd' },
+      { begin: 2, end: 3, value: 'bd' },
+      { begin: 3, end: 4, value: 'sd' },
+      { begin: 4, end: 5, value: 'bd' },
+      { begin: 5, end: 6, value: 'sd' },
+    ]);
+    expect(() =>
+      strudelRuntime.timelinePattern([{ start: 0, length: 2, patterns: [s('bd')] }], 4, 4),
+    ).toThrow(/Cykl startowy/);
+    expect(() =>
+      strudelRuntime.timelinePattern([{ start: 0, length: 2, patterns: [s('bd')] }], 4, 1.5),
+    ).toThrow(/Cykl startowy/);
+    expect(() =>
+      strudelRuntime.timelinePattern([{ start: 0, length: 2, patterns: [s('bd')] }], 4, -1),
+    ).toThrow(/Cykl startowy/);
+  });
 });

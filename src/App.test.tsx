@@ -8,6 +8,8 @@ const engineMocks = vi.hoisted(() => ({
   preload: vi.fn(async () => undefined),
   play: vi.fn(),
   playTrack: vi.fn(),
+  seekTrack: vi.fn(),
+  getTrackPosition: vi.fn(),
   stop: vi.fn(),
 }));
 
@@ -27,6 +29,8 @@ vi.mock('./audio/engine', () => ({
     preload = engineMocks.preload;
     play = engineMocks.play;
     playTrack = engineMocks.playTrack;
+    seekTrack = engineMocks.seekTrack;
+    getTrackPosition = engineMocks.getTrackPosition;
     stop = engineMocks.stop;
   },
 }));
@@ -55,6 +59,10 @@ beforeEach(() => {
   engineMocks.play.mockResolvedValue({ ok: true });
   engineMocks.playTrack.mockReset();
   engineMocks.playTrack.mockResolvedValue({ ok: true });
+  engineMocks.seekTrack.mockReset();
+  engineMocks.seekTrack.mockResolvedValue({ ok: true });
+  engineMocks.getTrackPosition.mockReset();
+  engineMocks.getTrackPosition.mockReturnValue(null);
   engineMocks.stop.mockReset();
   vi.spyOn(window, 'confirm').mockReturnValue(true);
 });
@@ -222,12 +230,15 @@ describe('App', () => {
 
     await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
     await waitFor(() =>
-      expect(engineMocks.playTrack).toHaveBeenCalledWith({
-        cpm: 30,
-        blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
-        clips: [{ start: 0, length: 4, blockIds: ['bas'] }],
-        totalLength: 4,
-      }),
+      expect(engineMocks.playTrack).toHaveBeenCalledWith(
+        {
+          cpm: 30,
+          blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
+          clips: [{ start: 0, length: 4, blockIds: ['bas'] }],
+          totalLength: 4,
+        },
+        { startCycle: 0 },
+      ),
     );
     expect(await screen.findByText(/Gra:/)).toBeInTheDocument();
     expect(engineMocks.playTrack).toHaveBeenCalledTimes(1);
@@ -321,15 +332,18 @@ describe('App', () => {
 
     await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
     await waitFor(() =>
-      expect(engineMocks.playTrack).toHaveBeenCalledWith({
-        cpm: 30,
-        blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
-        clips: [
-          { start: 0, length: 6, blockIds: ['bas'] },
-          { start: 2, length: 4, blockIds: ['bas'] },
-        ],
-        totalLength: 6,
-      }),
+      expect(engineMocks.playTrack).toHaveBeenCalledWith(
+        {
+          cpm: 30,
+          blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
+          clips: [
+            { start: 0, length: 6, blockIds: ['bas'] },
+            { start: 2, length: 4, blockIds: ['bas'] },
+          ],
+          totalLength: 6,
+        },
+        { startCycle: 0 },
+      ),
     );
 
     await user.click(screen.getByRole('button', { name: 'Zapisz' }));
@@ -339,6 +353,281 @@ describe('App', () => {
       expect(saved).toContain('start: 2');
       expect(saved).toContain('length: 6');
     });
+  });
+
+  it('startuje track od wybranego cyklu, pokazuje pozycję i seekuje w trakcie gry', async () => {
+    const user = userEvent.setup();
+    const trackSource = [
+      'id: set-1',
+      'name: Set 1',
+      'cpm: 30',
+      'sections:',
+      '  - name: Bass',
+      '    start: 0',
+      '    length: 4',
+      '    blocks:',
+      '      - bas',
+      '  - name: Lead',
+      '    start: 2',
+      '    length: 2',
+      '    blocks:',
+      '      - bas',
+      '',
+    ].join('\n');
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource,
+    });
+    let trackPosition: { cycle: number; totalLength: number } | null = {
+      cycle: 2.4,
+      totalLength: 4,
+    };
+    engineMocks.getTrackPosition.mockImplementation(() => trackPosition);
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+
+    const startInput = await screen.findByLabelText('Start / szukaj (cykl)');
+    await user.clear(startInput);
+    await user.type(startInput, '2');
+    await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
+
+    await waitFor(() =>
+      expect(engineMocks.playTrack).toHaveBeenCalledWith(
+        expect.objectContaining({ totalLength: 4 }),
+        { startCycle: 2 },
+      ),
+    );
+    expect(await screen.findByText(/Gra:/)).toBeInTheDocument();
+    expect(screen.getByText('cykl 2 / 4')).toBeInTheDocument();
+
+    const bass = screen.getByRole('button', { name: 'Klip Bass (start 0, długość 4)' });
+    const lead = screen.getByRole('button', { name: 'Klip Lead (start 2, długość 2)' });
+    await waitFor(() => expect(bass).toHaveAttribute('aria-current', 'true'));
+    expect(lead).toHaveAttribute('aria-current', 'true');
+
+    const seekInput = screen.getByLabelText('Start / szukaj (cykl)');
+    await user.clear(seekInput);
+    await user.type(seekInput, '3');
+    await user.click(screen.getByRole('button', { name: 'Przejdź' }));
+    await waitFor(() => expect(engineMocks.seekTrack).toHaveBeenCalledWith(3));
+
+    trackPosition = { cycle: 3.2, totalLength: 4 };
+    await waitFor(() => expect(screen.getByText('cykl 3 / 4')).toBeInTheDocument());
+    expect(lead).toHaveAttribute('aria-current', 'true');
+
+    trackPosition = { cycle: 0.5, totalLength: 4 };
+    await waitFor(() => expect(lead).not.toHaveAttribute('aria-current'));
+    expect(bass).toHaveAttribute('aria-current', 'true');
+  });
+
+  it('waliduje cykl startu i blokuje odtwarzanie przy błędnej wartości', async () => {
+    const user = userEvent.setup();
+    const trackSource = [
+      'id: set-1',
+      'name: Set 1',
+      'cpm: 30',
+      'sections:',
+      '  - name: Bass',
+      '    start: 0',
+      '    length: 4',
+      '    blocks:',
+      '      - bas',
+      '',
+    ].join('\n');
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource,
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+
+    const startInput = await screen.findByLabelText('Start / szukaj (cykl)');
+    const playButton = screen.getByRole('button', { name: '▶ Zagraj' });
+    await user.clear(startInput);
+    await user.type(startInput, '9');
+    expect(screen.getByText('Cykl startu musi być liczbą całkowitą z zakresu 0–3.')).toBeInTheDocument();
+    expect(playButton).toBeDisabled();
+
+    await user.clear(startInput);
+    await user.type(startInput, '-1');
+    expect(screen.getByText('Cykl startu musi być liczbą całkowitą z zakresu 0–3.')).toBeInTheDocument();
+    expect(playButton).toBeDisabled();
+
+    await user.clear(startInput);
+    await user.type(startInput, '2');
+    expect(screen.queryByText('Cykl startu musi być liczbą całkowitą z zakresu 0–3.')).not.toBeInTheDocument();
+    expect(playButton).toBeEnabled();
+    await user.click(playButton);
+    await waitFor(() =>
+      expect(engineMocks.playTrack).toHaveBeenCalledWith(expect.anything(), { startCycle: 2 }),
+    );
+  });
+
+  it('zatrzymuje grę przy zmianie planu, ale nie przy zmianie nazwy tracka', async () => {
+    const user = userEvent.setup();
+    const trackSource = [
+      'id: set-1',
+      'name: Set 1',
+      'cpm: 30',
+      'sections:',
+      '  - name: Bass',
+      '    start: 0',
+      '    length: 4',
+      '    blocks:',
+      '      - bas',
+      '',
+    ].join('\n');
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource,
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await user.click(await screen.findByRole('button', { name: '▶ Zagraj' }));
+    expect(await screen.findByText(/Gra:/)).toBeInTheDocument();
+    engineMocks.stop.mockClear();
+
+    const nameInput = screen.getByLabelText('Nazwa');
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Set 2');
+    expect(engineMocks.stop).not.toHaveBeenCalled();
+    expect(screen.getByText(/Gra:/)).toBeInTheDocument();
+
+    const startInput = screen.getByLabelText('Start sekcji 1 (cykle)');
+    await user.clear(startInput);
+    await user.type(startInput, '1');
+    await waitFor(() => expect(engineMocks.stop).toHaveBeenCalled());
+    expect(screen.queryByText(/Gra:/)).not.toBeInTheDocument();
+  });
+
+  it('gra track z listy od cyklu 0', async () => {
+    const user = userEvent.setup();
+    const trackSource = [
+      'id: set-1',
+      'name: Set 1',
+      'cpm: 30',
+      'sections:',
+      '  - name: Bass',
+      '    start: 0',
+      '    length: 4',
+      '    blocks:',
+      '      - bas',
+      '',
+    ].join('\n');
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource,
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await user.click(await screen.findByRole('button', { name: 'Zagraj Set 1' }));
+
+    await waitFor(() =>
+      expect(engineMocks.playTrack).toHaveBeenCalledWith(expect.anything(), { startCycle: 0 }),
+    );
+  });
+
+  it('resetuje cykl startu po przejściu z nowego tracka do istniejącego', async () => {
+    const user = userEvent.setup();
+    const trackSource = [
+      'id: set-1',
+      'name: Set 1',
+      'cpm: 30',
+      'sections:',
+      '  - name: Bass',
+      '    start: 0',
+      '    length: 4',
+      '    blocks:',
+      '      - bas',
+      '',
+    ].join('\n');
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource,
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await screen.findByRole('region', { name: 'Timeline' });
+    await user.click(screen.getByRole('button', { name: '+ Nowy track' }));
+    const startInput = screen.getByLabelText('Start / szukaj (cykl)');
+    await user.clear(startInput);
+    await user.type(startInput, '2');
+    expect(startInput).toHaveValue('2');
+
+    const list = screen.getByRole('list');
+    await user.click(within(list).getByText('Set 1'));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('0'),
+    );
+  });
+
+  it('ponownie waliduje cykl startu po zwiększeniu długości timeline', async () => {
+    const user = userEvent.setup();
+    const trackSource = [
+      'id: set-1',
+      'name: Set 1',
+      'cpm: 30',
+      'sections:',
+      '  - name: Bass',
+      '    start: 0',
+      '    length: 4',
+      '    blocks:',
+      '      - bas',
+      '',
+    ].join('\n');
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource,
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+
+    const startInput = await screen.findByLabelText('Start / szukaj (cykl)');
+    await user.clear(startInput);
+    await user.type(startInput, '9');
+    expect(screen.getByText('Cykl startu musi być liczbą całkowitą z zakresu 0–3.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '▶ Zagraj' })).toBeDisabled();
+
+    const stopInput = screen.getByLabelText('Koniec sekcji 1 (cykle)');
+    await user.clear(stopInput);
+    await user.type(stopInput, '12');
+
+    expect(screen.queryByText(/Cykl startu musi być/)).not.toBeInTheDocument();
+    expect(startInput).toHaveValue('9');
+    const playButton = screen.getByRole('button', { name: '▶ Zagraj' });
+    expect(playButton).toBeEnabled();
+    await user.click(playButton);
+    await waitFor(() =>
+      expect(engineMocks.playTrack).toHaveBeenCalledWith(
+        expect.objectContaining({ totalLength: 12 }),
+        { startCycle: 9 },
+      ),
+    );
+  });
+
+  it('zachowuje sesję po edycji id grającego nowego tracka', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await user.click(await screen.findByRole('button', { name: '+ Nowy track' }));
+    await user.click(screen.getByRole('checkbox', { name: /Bas/ }));
+    await user.click(screen.getByRole('button', { name: '▶ Zagraj' }));
+    expect(await screen.findByText(/Gra:/)).toBeInTheDocument();
+    engineMocks.stop.mockClear();
+
+    const idInput = screen.getByLabelText('Id (nazwa pliku)');
+    await user.clear(idInput);
+    await user.type(idInput, 'nowy-beat');
+
+    expect(engineMocks.stop).not.toHaveBeenCalled();
+    expect(screen.getByText(/Gra:/)).toBeInTheDocument();
+    const editor = screen.getByRole('region', { name: 'Edytor tracka' });
+    expect(within(editor).getByText('Gra')).toBeInTheDocument();
+    expect(within(editor).getByRole('button', { name: '■ Stop' })).toBeInTheDocument();
+    expect(editor.querySelector('.timeline-playhead')).not.toBeNull();
   });
 
 });

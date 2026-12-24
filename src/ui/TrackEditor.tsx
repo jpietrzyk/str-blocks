@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { Block } from '../domain/block';
+import { clampStartCycle, type PlaybackPosition } from '../domain/playback';
 import { validateTrackForSave } from '../domain/track';
 import { Timeline } from './Timeline';
 import type { TrackDraft, TrackSectionDraft } from './trackDraft';
@@ -16,7 +17,68 @@ import {
   updateSection,
 } from './trackDraft';
 
+function parseStartCycleText(text: string): number | undefined {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return undefined;
+  }
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+
+function startCycleError(totalLength: number): string {
+  if (totalLength <= 0) {
+    return 'Track nie ma jeszcze żadnych cykli.';
+  }
+  return `Cykl startu musi być liczbą całkowitą z zakresu 0–${totalLength - 1}.`;
+}
+
+interface StartTargetState {
+  identity: number;
+  totalLength: number;
+  text: string;
+  cycle: number;
+  error: string | null;
+}
+
+function normalizeStartTarget(
+  state: StartTargetState,
+  identity: number,
+  totalLength: number,
+): StartTargetState {
+  let next =
+    state.identity !== identity
+      ? { ...state, identity, totalLength: 0, text: '0', cycle: 0, error: null }
+      : state;
+  if (next.totalLength !== totalLength) {
+    const max = Math.max(totalLength - 1, 0);
+    if (totalLength <= 0) {
+      next = { ...next, identity, totalLength, text: '0', cycle: 0, error: null };
+    } else if (next.cycle > max) {
+      next = { ...next, identity, totalLength, text: String(max), cycle: max, error: null };
+    } else {
+      const parsed = parseStartCycleText(next.text);
+      if (parsed === undefined) {
+        next = {
+          ...next,
+          identity,
+          totalLength,
+          error: next.error ? startCycleError(totalLength) : null,
+        };
+      } else if (parsed > max) {
+        next = { ...next, identity, totalLength, text: String(max), cycle: max, error: null };
+      } else {
+        next = { ...next, identity, totalLength, cycle: parsed, error: null };
+      }
+    }
+  } else if (next.identity !== identity) {
+    next = { ...next, identity };
+  }
+  return next;
+}
+
 interface TrackEditorProps {
+  identity: number;
   draft: TrackDraft;
   blocks: Block[];
   dirty: boolean;
@@ -24,16 +86,20 @@ interface TrackEditorProps {
   saving: boolean;
   busy: boolean;
   playing: boolean;
+  playbackSessionId: number | null;
+  getTrackPosition: () => PlaybackPosition | null;
   error: string | null;
   onChange: (draft: TrackDraft) => void;
   onSave: () => void;
   onDelete: () => void;
   onDiscard: () => void;
-  onPlay: () => void;
+  onPlay: (startCycle: number) => void;
+  onSeek: (cycle: number) => void;
   onStop: () => void;
 }
 
 export function TrackEditor({
+  identity,
   draft,
   blocks,
   dirty,
@@ -41,24 +107,82 @@ export function TrackEditor({
   saving,
   busy,
   playing,
+  playbackSessionId,
+  getTrackPosition,
   error,
   onChange,
   onSave,
   onDelete,
   onDiscard,
   onPlay,
+  onSeek,
   onStop,
 }: TrackEditorProps) {
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [startTarget, setStartTarget] = useState<StartTargetState>({
+    identity,
+    totalLength: 0,
+    text: '0',
+    cycle: 0,
+    error: null,
+  });
   const blockIds = new Set(blocks.map((block) => block.id));
   const missingBlocks = [
     ...new Set(draft.sections.flatMap((section) => section.blocks).filter((id) => !blockIds.has(id))),
   ];
   const totalLength = draftTimelineLength(draft);
+  const cycleTotal = Number.isFinite(totalLength) && totalLength > 0 ? Math.floor(totalLength) : 0;
+  const maxStartCycle = Math.max(cycleTotal - 1, 0);
+  const currentStart = normalizeStartTarget(startTarget, identity, cycleTotal);
+  const startText = currentStart.text;
+  const startCycle = currentStart.cycle;
+  const startError = currentStart.error;
   const validationErrors = useMemo(
     () => validateTrackForSave(buildTrackFromDraft(draft)),
     [draft],
   );
+
+  function updateStartTarget(patch: Partial<Pick<StartTargetState, 'text' | 'cycle' | 'error'>>) {
+    setStartTarget({
+      ...currentStart,
+      identity,
+      totalLength: cycleTotal,
+      ...patch,
+    });
+  }
+
+  function handleStartTextChange(text: string) {
+    const parsed = parseStartCycleText(text);
+    if (cycleTotal <= 0 || parsed === undefined || parsed > maxStartCycle) {
+      updateStartTarget({ text, error: startCycleError(cycleTotal) });
+      return;
+    }
+    updateStartTarget({ text, cycle: parsed, error: null });
+  }
+
+  function commitStartCycle(cycle: number, seek: boolean) {
+    const clamped = clampStartCycle(cycle, cycleTotal);
+    updateStartTarget({ text: String(clamped), cycle: clamped, error: null });
+    if (seek && playing) {
+      onSeek(clamped);
+    }
+  }
+
+  function handleCommitSeek() {
+    const parsed = parseStartCycleText(startText);
+    if (cycleTotal <= 0 || parsed === undefined || parsed > maxStartCycle) {
+      updateStartTarget({ error: startCycleError(cycleTotal) });
+      return;
+    }
+    commitStartCycle(parsed, true);
+  }
+
+  function handlePlayClick() {
+    if (startError) {
+      return;
+    }
+    onPlay(startCycle);
+  }
 
   function handleAddSection() {
     const next = addSectionDraft(draft);
@@ -116,7 +240,33 @@ export function TrackEditor({
           </div>
         </div>
         <div className="editor-actions">
-          <button type="button" onClick={onPlay} disabled={busy}>
+          <label className="field track-start-field">
+            <span>Start / szukaj (cykl)</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={startText}
+              aria-invalid={startError ? true : undefined}
+              onChange={(event) => handleStartTextChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  handleCommitSeek();
+                }
+              }}
+            />
+            {startError && (
+              <span className="field-error" role="alert">
+                {startError}
+              </span>
+            )}
+          </label>
+          {playing && (
+            <button type="button" onClick={handleCommitSeek} disabled={startError !== null}>
+              Przejdź
+            </button>
+          )}
+          <button type="button" onClick={handlePlayClick} disabled={busy || startError !== null}>
             ▶ Zagraj
           </button>
           {playing && (
@@ -193,6 +343,11 @@ export function TrackEditor({
         selectedIndex={selectedIndex}
         onSelect={setSelectedIndex}
         onChangeClip={handleClipChange}
+        playbackSessionId={playbackSessionId}
+        getTrackPosition={getTrackPosition}
+        startCycle={startCycle}
+        onSeek={(cycle) => commitStartCycle(cycle, true)}
+        onSeekPreview={(cycle) => commitStartCycle(cycle, false)}
       />
 
       {validationErrors.length > 0 && (

@@ -60,9 +60,12 @@ async function evaluatePatternGlobal(code: string): Promise<unknown> {
   return pattern;
 }
 
-function timelinePatternGlobal(clips: PatternClip[], totalLength: number): unknown {
+function timelinePatternGlobal(clips: PatternClip[], totalLength: number, startCycle = 0): unknown {
   if (!Number.isInteger(totalLength) || totalLength < 1) {
     throw new Error('Długość timeline\u2019u musi być dodatnią liczbą całkowitą.');
+  }
+  if (!Number.isInteger(startCycle) || startCycle < 0 || startCycle >= totalLength) {
+    throw new Error('Cykl startowy musi być liczbą całkowitą z zakresu 0..totalLength-1.');
   }
   const normalized = clips.filter((clip) => clip.length > 0);
   if (normalized.length === 0) {
@@ -74,11 +77,20 @@ function timelinePatternGlobal(clips: PatternClip[], totalLength: number): unkno
     const stop = Fraction(clip.start + clip.length).div(totalLength);
     return pure(clipPattern).compress(start, stop);
   });
-  return stack(...parts).slow(totalLength).restartJoin();
+  const timeline = stack(...parts).slow(totalLength).restartJoin();
+  return startCycle === 0 ? timeline : timeline.early(startCycle);
 }
 
 function playPatternGlobal(pattern: unknown): Promise<unknown> {
   return requireRepl().setPattern(pattern, true);
+}
+
+function currentCycleGlobal(): number | null {
+  if (!repl || !repl.scheduler.started) {
+    return null;
+  }
+  const cycle = repl.scheduler.now();
+  return Number.isFinite(cycle) ? Math.max(0, cycle) : null;
 }
 
 function installPlayMethod(): void {
@@ -138,7 +150,9 @@ export const strudelRuntime: StrudelRuntime = {
   initStrudel: (options) => initRuntime(options),
   evaluate: (code, autoplay = true) => requireRepl().evaluate(code, autoplay),
   evaluatePattern: (code) => evaluatePatternGlobal(code),
-  timelinePattern: (clips, totalLength) => timelinePatternGlobal(clips, totalLength),
+  timelinePattern: (clips, totalLength, startCycle = 0) =>
+    timelinePatternGlobal(clips, totalLength, startCycle),
   playPattern: (pattern) => playPatternGlobal(pattern),
+  currentCycle: () => currentCycleGlobal(),
   hush: () => hushGlobal(),
 };
