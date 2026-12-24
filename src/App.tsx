@@ -11,10 +11,12 @@ import {
   buildTrackPlayback,
   createTrackTemplate,
   trackPlaybackSignature,
+  trackTimelineLength,
   uniqueTrackId,
   validateTrackForSave,
   type Track,
 } from './domain/track';
+import { clampScrubCycle, snapScrubCycle } from './domain/scrub';
 import {
   isFileSystemAccessSupported,
   loadRememberedWorkspace,
@@ -36,7 +38,7 @@ import {
   trackDraftSignature,
   type TrackDraft,
 } from './ui/trackDraft';
-import type { PlayingState, PlaySource } from './ui/types';
+import type { PlayingState, PlaySource, ScrubUiState } from './ui/types';
 import { errorMessage, isAbortError } from './utils/errors';
 
 const audioEngine = new AudioEngine();
@@ -52,6 +54,14 @@ interface TrackEditorState {
   draft: TrackDraft | null;
   baseline: string | null;
   identity: number;
+}
+
+interface ScrubSessionState {
+  requestId: number;
+  identity: number;
+  totalLength: number;
+  wasPlaying: boolean;
+  resumeCycle: number | null;
 }
 
 let nextTrackEditorIdentity = 0;
@@ -118,10 +128,14 @@ export default function App() {
   const [trackSaving, setTrackSaving] = useState(false);
   const [trackSaveError, setTrackSaveError] = useState<string | null>(null);
   const [playing, setPlaying] = useState<PlayingState | null>(null);
+  const [scrub, setScrub] = useState<ScrubUiState | null>(null);
   const [playBusy, setPlayBusy] = useState(false);
   const [playError, setPlayError] = useState<string | null>(null);
   const playRequestRef = useRef(0);
   const playSessionRef = useRef(0);
+  const scrubRequestRef = useRef(0);
+  const scrubSessionRef = useRef<ScrubSessionState | null>(null);
+  const scrubFloorRef = useRef<number | null>(null);
 
   const draft = editor.draft;
   const dirty = isDraftDirty(editor);
@@ -192,7 +206,15 @@ export default function App() {
     );
   }, [tracks, trackQuery]);
 
+  const clearScrubState = useCallback(() => {
+    scrubRequestRef.current += 1;
+    scrubSessionRef.current = null;
+    scrubFloorRef.current = null;
+    setScrub(null);
+  }, []);
+
   const openWorkspace = useCallback(async (nextWorkspace: Workspace) => {
+    clearScrubState();
     audioEngine.stop();
     playRequestRef.current += 1;
     setPlaying(null);
@@ -235,7 +257,7 @@ export default function App() {
     } finally {
       setLoadingListing(false);
     }
-  }, []);
+  }, [clearScrubState]);
 
   const selectBlockInternal = useCallback((block: Block) => {
     const nextDraft = draftFromBlock(block);
@@ -349,6 +371,9 @@ export default function App() {
     if (!workspace) {
       return;
     }
+    if (scrubSessionRef.current) {
+      handleScrubCancel();
+    }
     setWorkspaceError(null);
     setLoadingListing(true);
     try {
@@ -450,6 +475,7 @@ export default function App() {
     }
     if (playing && playing.kind === 'block' && (playing.id === id || playing.id === draft.block.id)) {
       playRequestRef.current += 1;
+      clearScrubState();
       audioEngine.stop();
       setPlaying(null);
       setPlayBusy(false);
@@ -494,12 +520,18 @@ export default function App() {
     if (trackDirty && !window.confirm('Masz niezapisane zmiany tracka. Porzucić je?')) {
       return;
     }
+    if (scrubSessionRef.current) {
+      handleScrubCancel();
+    }
     selectTrackInternal(track);
   }
 
   function handleNewTrack() {
     if (trackDirty && !window.confirm('Masz niezapisane zmiany tracka. Porzucić je?')) {
       return;
+    }
+    if (scrubSessionRef.current) {
+      handleScrubCancel();
     }
     const existingIds = tracks.map((track) => track.id);
     const id = uniqueTrackId('nowy-track', existingIds);
@@ -509,6 +541,9 @@ export default function App() {
   }
 
   function handleTrackDraftChange(nextDraft: TrackDraft) {
+    if (scrubSessionRef.current) {
+      handleStop();
+    }
     if (
       playing?.kind === 'track' &&
       playing.track !== undefined &&
@@ -585,6 +620,7 @@ export default function App() {
     }
     if (playing && playing.kind === 'track' && (playing.id === id || playing.id === trackDraft.id)) {
       playRequestRef.current += 1;
+      clearScrubState();
       audioEngine.stop();
       setPlaying(null);
       setPlayBusy(false);
@@ -611,6 +647,9 @@ export default function App() {
     if (!trackDraft) {
       return;
     }
+    if (scrubSessionRef.current) {
+      handleScrubCancel();
+    }
     const originalId = trackDraft.originalId;
     const fallback = originalId ? tracks.find((track) => track.id === originalId) : undefined;
     const nextTrack = fallback ?? (originalId === null ? sortTracks(tracks)[0] : undefined);
@@ -623,6 +662,7 @@ export default function App() {
   }
 
   async function playBlock(block: Block, source: PlaySource) {
+    clearScrubState();
     const requestId = ++playRequestRef.current;
     setPlayError(null);
     setPlayBusy(true);
@@ -657,6 +697,7 @@ export default function App() {
     startCycle = 0,
     draftIdentity?: number,
   ) {
+    clearScrubState();
     const requestId = ++playRequestRef.current;
     setPlayError(null);
     const playback = buildTrackPlayback(track, blocks);
@@ -729,7 +770,159 @@ export default function App() {
     }
   }
 
+  function handleScrubStart(cycle: number) {
+    if (!trackDraft) {
+      return;
+    }
+    const identity = trackEditor.identity;
+    const track = buildTrackFromDraft(trackDraft);
+    const playback = buildTrackPlayback(track, blocks);
+    const totalLength = playback.ok ? playback.plan.totalLength : trackTimelineLength(track);
+    const safeTotal = Number.isFinite(totalLength) && totalLength > 0 ? Math.floor(totalLength) : 0;
+    if (safeTotal <= 0) {
+      return;
+    }
+    const matching =
+      editorTrackPlaying && playing?.kind === 'track' && playing.track !== undefined;
+    const wasPlaying = matching && playback.ok;
+    const position = wasPlaying ? audioEngine.getTrackPosition() : null;
+    const resumeCycle = wasPlaying
+      ? snapScrubCycle(position?.cycle ?? playing?.track?.startCycle ?? 0, safeTotal)
+      : null;
+    playRequestRef.current += 1;
+    if (!wasPlaying) {
+      audioEngine.stop();
+      setPlaying(null);
+    }
+    setPlayBusy(false);
+    const requestId = ++scrubRequestRef.current;
+    const session: ScrubSessionState = {
+      requestId,
+      identity,
+      totalLength: safeTotal,
+      wasPlaying,
+      resumeCycle,
+    };
+    scrubSessionRef.current = session;
+    const initial = clampScrubCycle(cycle, safeTotal);
+    const floor = Math.floor(initial);
+    scrubFloorRef.current = floor;
+    setScrub({
+      identity,
+      name: track.name.trim() || track.id.trim() || 'Nowy track',
+      totalLength: safeTotal,
+      cycle: floor,
+      preparing: playback.ok,
+      wasPlaying,
+    });
+    setPlayError(null);
+    if (!playback.ok) {
+      return;
+    }
+    void audioEngine
+      .beginScrub(playback.plan, initial)
+      .then((result) => {
+        if (scrubRequestRef.current !== requestId || scrubSessionRef.current !== session) {
+          return;
+        }
+        if (result.ok) {
+          setScrub((current) =>
+            current && current.identity === identity ? { ...current, preparing: false } : current,
+          );
+          return;
+        }
+        scrubSessionRef.current = null;
+        scrubRequestRef.current += 1;
+        scrubFloorRef.current = null;
+        audioEngine.stop();
+        setScrub(null);
+        setPlaying(null);
+        setPlayBusy(false);
+        setPlayError(result.error);
+      })
+      .catch((error) => {
+        if (scrubRequestRef.current !== requestId || scrubSessionRef.current !== session) {
+          return;
+        }
+        scrubSessionRef.current = null;
+        scrubRequestRef.current += 1;
+        scrubFloorRef.current = null;
+        audioEngine.stop();
+        setScrub(null);
+        setPlaying(null);
+        setPlayBusy(false);
+        setPlayError(errorMessage(error));
+      });
+  }
+
+  function handleScrubMove(cycle: number) {
+    const session = scrubSessionRef.current;
+    if (!session) {
+      return;
+    }
+    audioEngine.updateScrub(cycle);
+    const clamped = clampScrubCycle(cycle, session.totalLength);
+    const floor = Math.floor(clamped);
+    if (scrubFloorRef.current === floor) {
+      return;
+    }
+    scrubFloorRef.current = floor;
+    setScrub((current) =>
+      current && current.identity === session.identity ? { ...current, cycle: floor } : current,
+    );
+  }
+
+  function handleScrubEnd(cycle: number) {
+    const session = scrubSessionRef.current;
+    scrubSessionRef.current = null;
+    scrubFloorRef.current = null;
+    scrubRequestRef.current += 1;
+    audioEngine.endScrub();
+    setScrub(null);
+    if (!session) {
+      return;
+    }
+    const snapped = snapScrubCycle(cycle, session.totalLength);
+    if (session.wasPlaying) {
+      void resumeTrackPlayback(snapped);
+    }
+  }
+
+  function handleScrubCancel() {
+    const session = scrubSessionRef.current;
+    scrubSessionRef.current = null;
+    scrubFloorRef.current = null;
+    scrubRequestRef.current += 1;
+    audioEngine.endScrub();
+    setScrub(null);
+    if (session?.wasPlaying && session.resumeCycle !== null) {
+      void resumeTrackPlayback(session.resumeCycle);
+    }
+  }
+
+  async function resumeTrackPlayback(cycle: number) {
+    const requestId = ++playRequestRef.current;
+    setPlayError(null);
+    const result = await audioEngine.seekTrack(cycle);
+    if (requestId !== playRequestRef.current) {
+      return;
+    }
+    if (result.ok) {
+      setPlaying((current) =>
+        current && current.kind === 'track' && current.track
+          ? { ...current, track: { ...current.track, startCycle: cycle } }
+          : current,
+      );
+    } else {
+      audioEngine.stop();
+      setPlaying(null);
+      setPlayBusy(false);
+      setPlayError(result.error);
+    }
+  }
+
   function handleStop() {
+    clearScrubState();
     playRequestRef.current += 1;
     audioEngine.stop();
     setPlaying(null);
@@ -882,6 +1075,10 @@ export default function App() {
               onPlay={handlePlayTrackFromEditor}
               onSeek={(cycle) => void handleSeekTrack(cycle)}
               onStop={handleStop}
+              onScrubStart={handleScrubStart}
+              onScrubMove={handleScrubMove}
+              onScrubEnd={handleScrubEnd}
+              onScrubCancel={handleScrubCancel}
             />
           ) : (
             <div className="content-placeholder">
@@ -897,6 +1094,7 @@ export default function App() {
 
       <PlayerBar
         playing={playing}
+        scrub={scrub}
         busy={playBusy}
         error={playError}
         getTrackPosition={getTrackPosition}

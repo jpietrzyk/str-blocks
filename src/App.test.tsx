@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
@@ -9,6 +9,9 @@ const engineMocks = vi.hoisted(() => ({
   play: vi.fn(),
   playTrack: vi.fn(),
   seekTrack: vi.fn(),
+  beginScrub: vi.fn(),
+  updateScrub: vi.fn(),
+  endScrub: vi.fn(),
   getTrackPosition: vi.fn(),
   stop: vi.fn(),
 }));
@@ -30,6 +33,9 @@ vi.mock('./audio/engine', () => ({
     play = engineMocks.play;
     playTrack = engineMocks.playTrack;
     seekTrack = engineMocks.seekTrack;
+    beginScrub = engineMocks.beginScrub;
+    updateScrub = engineMocks.updateScrub;
+    endScrub = engineMocks.endScrub;
     getTrackPosition = engineMocks.getTrackPosition;
     stop = engineMocks.stop;
   },
@@ -43,6 +49,37 @@ vi.mock('./storage/fsAccess', () => ({
 
 function makeSource(id: string, name: string, code = 'note("c3")') {
   return `---\nid: ${id}\nname: ${name}\n---\n\n\`\`\`js\n${code}\n\`\`\`\n`;
+}
+
+function stubTimelineCanvas(left = 100) {
+  const canvas = document.querySelector('.timeline-canvas') as HTMLElement;
+  vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+    x: left,
+    y: 0,
+    left,
+    top: 0,
+    right: left + 480,
+    bottom: 100,
+    width: 480,
+    height: 100,
+    toJSON: () => ({}),
+  });
+  return canvas;
+}
+
+function trackSource(id = 'set-1', name = 'Set 1') {
+  return [
+    `id: ${id}`,
+    `name: ${name}`,
+    'cpm: 30',
+    'sections:',
+    '  - name: Bass',
+    '    start: 0',
+    '    length: 4',
+    '    blocks:',
+    '      - bas',
+    '',
+  ].join('\n');
 }
 
 async function openWith(workspace: MemoryWorkspace, user: ReturnType<typeof userEvent.setup>) {
@@ -61,6 +98,10 @@ beforeEach(() => {
   engineMocks.playTrack.mockResolvedValue({ ok: true });
   engineMocks.seekTrack.mockReset();
   engineMocks.seekTrack.mockResolvedValue({ ok: true });
+  engineMocks.beginScrub.mockReset();
+  engineMocks.beginScrub.mockResolvedValue({ ok: true });
+  engineMocks.updateScrub.mockReset();
+  engineMocks.endScrub.mockReset();
   engineMocks.getTrackPosition.mockReset();
   engineMocks.getTrackPosition.mockReturnValue(null);
   engineMocks.stop.mockReset();
@@ -651,4 +692,166 @@ describe('App', () => {
     expect(editor.querySelector('.timeline-playhead')).not.toBeNull();
   });
 
+  it('scrubuje zatrzymany track i po zwolnieniu ustawia zaokrąglony cel startu', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await screen.findByRole('region', { name: 'Timeline' });
+    const canvas = stubTimelineCanvas(100);
+    const handle = document.querySelector('.timeline-scrub-handle') as HTMLElement;
+
+    fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientX: 100 });
+    expect(engineMocks.beginScrub).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cpm: 30,
+        totalLength: 4,
+        blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
+      }),
+      0,
+    );
+    expect(await screen.findByText(/Scratch:/)).toBeInTheDocument();
+
+    fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 196 });
+    await waitFor(() => expect(engineMocks.updateScrub).toHaveBeenCalledWith(2.4));
+    await waitFor(() => expect(screen.getByText('cykl 2 / 4')).toBeInTheDocument());
+
+    fireEvent.pointerUp(canvas, { pointerId: 1, button: 0, clientX: 196 });
+    expect(engineMocks.endScrub).toHaveBeenCalled();
+    await waitFor(() =>
+      expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('2'),
+    );
+    expect(engineMocks.seekTrack).not.toHaveBeenCalled();
+    expect(screen.getByText('Nic nie gra')).toBeInTheDocument();
+  });
+
+  it('scrub w trakcie gry wznawia odtwarzanie od zaokrąglonej pozycji', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    engineMocks.getTrackPosition.mockReturnValue({ cycle: 1.4, totalLength: 4 });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await user.click(await screen.findByRole('button', { name: '▶ Zagraj' }));
+    await screen.findByText(/Gra:/);
+    await waitFor(() => {
+      const playhead = document.querySelector('.timeline-playhead') as HTMLElement | null;
+      expect(playhead).not.toBeNull();
+      expect(Number.parseFloat(playhead!.style.left)).toBeCloseTo(56);
+    });
+    const canvas = stubTimelineCanvas(100);
+    const handle = document.querySelector('.timeline-scrub-handle') as HTMLElement;
+    engineMocks.stop.mockClear();
+
+    fireEvent.pointerDown(handle, { pointerId: 2, button: 0, clientX: 156 });
+    expect(engineMocks.beginScrub).toHaveBeenCalled();
+    expect(engineMocks.beginScrub.mock.calls[0]?.[1]).toBeCloseTo(1.4);
+    expect(engineMocks.stop).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Scratch:/)).toBeInTheDocument();
+
+    fireEvent.pointerMove(canvas, { pointerId: 2, clientX: 236 });
+    await waitFor(() => expect(engineMocks.updateScrub).toHaveBeenCalledWith(3.4));
+    engineMocks.getTrackPosition.mockReturnValue({ cycle: 3, totalLength: 4 });
+    fireEvent.pointerUp(canvas, { pointerId: 2, button: 0, clientX: 236 });
+
+    expect(engineMocks.endScrub).toHaveBeenCalled();
+    await waitFor(() => expect(engineMocks.seekTrack).toHaveBeenCalledWith(3));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('3'),
+    );
+    expect(screen.getByText(/Gra:/)).toBeInTheDocument();
+  });
+
+  it('anulowanie scrubu w trakcie gry wraca do pozycji sprzed gestu', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    engineMocks.getTrackPosition.mockReturnValue({ cycle: 1.4, totalLength: 4 });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await user.click(await screen.findByRole('button', { name: '▶ Zagraj' }));
+    await screen.findByText(/Gra:/);
+    await waitFor(() => {
+      const playhead = document.querySelector('.timeline-playhead') as HTMLElement | null;
+      expect(playhead).not.toBeNull();
+      expect(Number.parseFloat(playhead!.style.left)).toBeCloseTo(56);
+    });
+    const canvas = stubTimelineCanvas(100);
+    const handle = document.querySelector('.timeline-scrub-handle') as HTMLElement;
+    engineMocks.stop.mockClear();
+
+    fireEvent.pointerDown(handle, { pointerId: 3, button: 0, clientX: 156 });
+    await screen.findByText(/Scratch:/);
+    fireEvent.pointerMove(canvas, { pointerId: 3, clientX: 236 });
+    await waitFor(() => expect(engineMocks.updateScrub).toHaveBeenCalledWith(3.4));
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    expect(engineMocks.endScrub).toHaveBeenCalled();
+    await waitFor(() => expect(engineMocks.seekTrack).toHaveBeenCalledWith(1));
+    expect(engineMocks.seekTrack).not.toHaveBeenCalledWith(3);
+    expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('0');
+    expect(engineMocks.stop).not.toHaveBeenCalled();
+    expect(screen.getByText(/Gra:/)).toBeInTheDocument();
+  });
+
+  it('Stop w trakcie scrubu czyści podgląd i zatrzymuje magistralę', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await screen.findByRole('region', { name: 'Timeline' });
+    stubTimelineCanvas(100);
+    const handle = document.querySelector('.timeline-scrub-handle') as HTMLElement;
+
+    fireEvent.pointerDown(handle, { pointerId: 4, button: 0, clientX: 100 });
+    await screen.findByText(/Scratch:/);
+    fireEvent.click(screen.getByRole('button', { name: '■ Stop' }));
+
+    expect(engineMocks.stop).toHaveBeenCalled();
+    expect(screen.getByText('Nic nie gra')).toBeInTheDocument();
+    expect(engineMocks.seekTrack).not.toHaveBeenCalled();
+  });
+
+  it('pokazuje przygotowanie scrubu i błąd kompilacji bez wznowienia gry', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    let finishScrub: (result: { ok: boolean; error?: string }) => void = () => {};
+    engineMocks.beginScrub.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishScrub = resolve;
+        }),
+    );
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await screen.findByRole('region', { name: 'Timeline' });
+    const canvas = stubTimelineCanvas(100);
+    const handle = document.querySelector('.timeline-scrub-handle') as HTMLElement;
+
+    fireEvent.pointerDown(handle, { pointerId: 5, button: 0, clientX: 100 });
+    expect(await screen.findByText(/Przygotowuję odsłuch:/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '■ Stop' })).toBeEnabled();
+
+    finishScrub({ ok: false, error: 'Blok "Bas" (bas): bad' });
+    await waitFor(() =>
+      expect(screen.getByText(/Błąd odtwarzania: Blok "Bas" \(bas\): bad/)).toBeInTheDocument(),
+    );
+    expect(screen.getByText('Nic nie gra')).toBeInTheDocument();
+    fireEvent.pointerUp(canvas, { pointerId: 5, button: 0, clientX: 100 });
+    expect(engineMocks.seekTrack).not.toHaveBeenCalled();
+    expect(engineMocks.stop).toHaveBeenCalled();
+  });
 });

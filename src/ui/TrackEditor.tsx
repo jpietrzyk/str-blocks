@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { Block } from '../domain/block';
 import { clampStartCycle, type PlaybackPosition } from '../domain/playback';
+import { snapScrubCycle } from '../domain/scrub';
 import { validateTrackForSave } from '../domain/track';
 import { Timeline } from './Timeline';
 import type { TrackDraft, TrackSectionDraft } from './trackDraft';
@@ -99,6 +100,10 @@ interface TrackEditorProps {
   onPlay: (startCycle: number) => void;
   onSeek: (cycle: number) => void;
   onStop: () => void;
+  onScrubStart: (cycle: number) => void;
+  onScrubMove: (cycle: number) => void;
+  onScrubEnd: (cycle: number) => void;
+  onScrubCancel: () => void;
 }
 
 export function TrackEditor({
@@ -120,6 +125,10 @@ export function TrackEditor({
   onPlay,
   onSeek,
   onStop,
+  onScrubStart,
+  onScrubMove,
+  onScrubEnd,
+  onScrubCancel,
 }: TrackEditorProps) {
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [startTarget, setStartTarget] = useState<StartTargetState>({
@@ -361,6 +370,13 @@ export function TrackEditor({
         startCycle={startCycle}
         onSeek={(cycle) => commitStartCycle(cycle, true)}
         onSeekPreview={(cycle) => commitStartCycle(cycle, false)}
+        onScrubStart={onScrubStart}
+        onScrubMove={onScrubMove}
+        onScrubEnd={(cycle) => {
+          commitStartCycle(snapScrubCycle(cycle, cycleTotal), false);
+          onScrubEnd(cycle);
+        }}
+        onScrubCancel={onScrubCancel}
       />
 
       {validationErrors.length > 0 && (

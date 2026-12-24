@@ -155,6 +155,19 @@ export function trackPlaybackSignature(track: Pick<Track, 'cpm' | 'sections'>): 
   });
 }
 
+export function trackPlaybackPlanSignature(plan: TrackPlaybackPlan): string {
+  return JSON.stringify({
+    cpm: plan.cpm,
+    totalLength: plan.totalLength,
+    blocks: plan.blocks.map((block) => ({ id: block.id, code: block.code })),
+    clips: plan.clips.map((clip) => ({
+      start: clip.start,
+      length: clip.length,
+      blockIds: clip.blockIds,
+    })),
+  });
+}
+
 export function parseTrack(source: string): Track {
   const text = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   let data: unknown;

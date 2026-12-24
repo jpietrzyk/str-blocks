@@ -9,6 +9,7 @@
   --muted: #9199b0;
   --accent: #6ea8fe;
   --accent-2: #59d6c0;
+  --scrub: #ffcf8a;
   --danger: #ff6b7a;
   --danger-bg: rgba(255, 107, 122, 0.12);
   --accent-bg: rgba(110, 168, 254, 0.14);
@@ -613,6 +614,11 @@ code,
   box-shadow: 0 0 8px rgba(89, 214, 192, 0.7);
 }
 
+.status-dot.on.scrub {
+  background: var(--scrub);
+  box-shadow: 0 0 8px rgba(255, 207, 138, 0.75);
+}
+
 .player-error {
   color: #ffd0d6;
   font-size: 13px;
@@ -726,11 +732,17 @@ code,
   cursor: pointer;
 }
 
+.timeline-canvas.scrubbing {
+  cursor: ew-resize;
+  user-select: none;
+}
+
 .timeline-ruler {
   position: relative;
   border-bottom: 1px solid var(--border);
   background: var(--panel-2);
   cursor: pointer;
+  touch-action: none;
 }
 
 .timeline-ruler:focus-visible {
@@ -892,6 +904,47 @@ code,
   width: 0;
   border-left: 1px dashed var(--accent);
   opacity: 0.75;
+}
+
+.timeline-playhead.scrubbing {
+  background: var(--scrub);
+  box-shadow: 0 0 10px rgba(255, 207, 138, 0.85);
+}
+
+.timeline-playhead.scrubbing::before {
+  border-top-color: var(--scrub);
+}
+
+.timeline-scrub-handle {
+  position: absolute;
+  top: 0;
+  width: 20px;
+  height: 28px;
+  margin-left: -10px;
+  z-index: 4;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.timeline-scrub-handle::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  width: 12px;
+  height: 12px;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: rgba(15, 17, 23, 0.85);
+  opacity: 0.7;
+}
+
+.timeline-scrub-handle:hover::before,
+.timeline-scrub-handle.scrubbing::before {
+  border-color: var(--scrub);
+  opacity: 1;
+  box-shadow: 0 0 8px rgba(255, 207, 138, 0.55);
 }
 
 .track-validation p {

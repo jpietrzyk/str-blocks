@@ -1,9 +1,24 @@
 declare module '@strudel/core' {
+  export interface HapLike {
+    whole: {
+      begin: { valueOf(): number };
+      end: { valueOf(): number };
+    };
+    part: {
+      begin: { valueOf(): number };
+      end: { valueOf(): number };
+    };
+    duration: number;
+    value: Record<string, unknown>;
+    hasOnset(): boolean;
+    ensureObjectValue(): void;
+  }
   export interface PatternLike {
     compress(begin: unknown, end: unknown): PatternLike;
     slow(factor: number): PatternLike;
     early(offset: unknown): PatternLike;
     restartJoin(): PatternLike;
+    queryArc(begin: number, end: number, options?: Record<string, unknown>): HapLike[];
   }
   export const Pattern: { prototype: Record<string, unknown> };
   export const silence: unknown;
@@ -23,6 +38,16 @@ declare module '@strudel/core' {
 }
 
 declare module '@strudel/webaudio' {
+  export interface AudioOrbitLike {
+    output: GainNode;
+    disconnect(): void;
+  }
+
+  export interface AudioControllerLike {
+    nodes: Record<number, AudioOrbitLike>;
+    getOrbit(orbit: number, channels?: number[]): AudioOrbitLike;
+  }
+
   export interface StrudelRepl {
     evaluate(code: string, autoplay?: boolean, shouldHush?: boolean): Promise<unknown>;
     stop(): void;
@@ -44,6 +69,15 @@ declare module '@strudel/webaudio' {
     options?: Record<string, unknown>,
   ): Promise<void>;
   export function aliasBank(source: string | Record<string, unknown>): Promise<void>;
+  export function getAudioContext(): AudioContext;
+  export function getSuperdoughAudioController(): AudioControllerLike;
+  export function superdough(
+    value: Record<string, unknown>,
+    time: number,
+    hapDuration: number,
+    cps?: number,
+    cycle?: number,
+  ): Promise<unknown>;
 }
 
 declare module '@strudel/transpiler' {
