@@ -1,22 +1,31 @@
 import { describe, expect, it, vi } from 'vitest';
 import { cpmToCps } from '../domain/tempo';
 import { AudioEngine, type StrudelRuntime } from './engine';
+import type { PatternEvent, PreparedEventSlice } from './types';
 
 function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   let capturedOptions: Parameters<StrudelRuntime['initStrudel']>[0];
   const evaluate = vi.fn<StrudelRuntime['evaluate']>(async () => undefined);
   const evaluatePattern = vi.fn<StrudelRuntime['evaluatePattern']>(async (code) => ({ patternFor: code }));
   const timelinePattern = vi.fn<StrudelRuntime['timelinePattern']>(
-    (clips, totalLength, startCycle = 0) => ({
-      timeline: { clips, totalLength, startCycle },
+    (clips, totalLength, startCycle = 0, catchUp) => ({
+      timeline: {
+        clips,
+        totalLength,
+        startCycle,
+        ...(catchUp ? { catchUp } : {}),
+      },
     }),
   );
   const playPattern = vi.fn<StrudelRuntime['playPattern']>(async () => undefined);
   const currentCycle = vi.fn<StrudelRuntime['currentCycle']>(() => null);
   const hush = vi.fn<StrudelRuntime['hush']>();
   const queryScrubEvents = vi.fn<StrudelRuntime['queryScrubEvents']>(() => []);
-  const beginScrubBus = vi.fn<StrudelRuntime['beginScrubBus']>();
-  const playScrubEvent = vi.fn<StrudelRuntime['playScrubEvent']>(async () => undefined);
+  const queryEvents = vi.fn<StrudelRuntime['queryEvents']>(() => []);
+  const prepareEventSlice = vi.fn<StrudelRuntime['prepareEventSlice']>(async () => null);
+  const playEventSlice = vi.fn<StrudelRuntime['playEventSlice']>(async () => undefined);
+  const beginScrubBus = vi.fn<StrudelRuntime['beginScrubBus']>(() => 1);
+  const stopScrubSlice = vi.fn<StrudelRuntime['stopScrubSlice']>();
   const endScrubBus = vi.fn<StrudelRuntime['endScrubBus']>();
   const initAudioOnFirstClick = vi.fn(async () => undefined);
   const initStrudel = vi.fn<StrudelRuntime['initStrudel']>(async (options) => {
@@ -33,8 +42,11 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     currentCycle,
     hush,
     queryScrubEvents,
+    queryEvents,
+    prepareEventSlice,
+    playEventSlice,
     beginScrubBus,
-    playScrubEvent,
+    stopScrubSlice,
     endScrubBus,
     ...overrides,
   };
@@ -47,8 +59,11 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     currentCycle: runtime.currentCycle as typeof currentCycle,
     hush: runtime.hush as typeof hush,
     queryScrubEvents: runtime.queryScrubEvents as typeof queryScrubEvents,
+    queryEvents: runtime.queryEvents as typeof queryEvents,
+    prepareEventSlice: runtime.prepareEventSlice as typeof prepareEventSlice,
+    playEventSlice: runtime.playEventSlice as typeof playEventSlice,
     beginScrubBus: runtime.beginScrubBus as typeof beginScrubBus,
-    playScrubEvent: runtime.playScrubEvent as typeof playScrubEvent,
+    stopScrubSlice: runtime.stopScrubSlice as typeof stopScrubSlice,
     endScrubBus: runtime.endScrubBus as typeof endScrubBus,
     initAudioOnFirstClick: runtime.initAudioOnFirstClick as typeof initAudioOnFirstClick,
     initStrudel: runtime.initStrudel as typeof initStrudel,
@@ -326,7 +341,7 @@ describe('AudioEngine', () => {
     const result = await engine.playTrack(plan, { startCycle: 4 });
 
     expect(result).toEqual({ ok: true });
-    expect(fake.timelinePattern.mock.calls[0]?.[2]).toBe(4);
+    expect(fake.timelinePattern.mock.calls.at(-1)?.[2]).toBe(4);
     expect(fake.playPattern).toHaveBeenCalledWith({
       timeline: {
         clips: [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
@@ -453,8 +468,7 @@ describe('AudioEngine', () => {
 
     expect(first).toEqual({ ok: true });
     expect(second).toEqual({ ok: true });
-    expect(fake.timelinePattern).toHaveBeenCalledTimes(1);
-    expect(fake.timelinePattern).toHaveBeenCalledWith(expect.any(Array), 6, 4);
+    expect(fake.timelinePattern).toHaveBeenLastCalledWith(expect.any(Array), 6, 4);
     expect(fake.playPattern).toHaveBeenCalledWith({
       timeline: {
         clips: [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
@@ -475,6 +489,7 @@ describe('AudioEngine', () => {
       totalLength: 6,
     };
     await engine.playTrack(plan);
+    fake.playPattern.mockClear();
     fake.playPattern.mockImplementationOnce(
       () =>
         new Promise<void>((resolve) => {
@@ -493,6 +508,124 @@ describe('AudioEngine', () => {
     expect(engine.getTrackPosition()).toBeNull();
   });
 
+  describe('retrigger przy starcie i seeku', () => {
+    const plan = {
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [{ start: 0, length: 6, blockIds: ['drums'] }],
+      totalLength: 6,
+    };
+    const longEvent: PatternEvent = { at: 0, durationCycles: 4, handle: 'long' };
+    const onsetAtSeek: PatternEvent = { at: 2, durationCycles: 2, handle: 'onset' };
+    const slice = (event: PatternEvent, atCycle: number): PreparedEventSlice => ({
+      event,
+      value: { marker: event.handle, atCycle },
+      holdCycles: Math.max(event.at + event.durationCycles - atCycle, 0.001),
+      audibleEndCycles: event.at + event.durationCycles,
+    });
+
+    it('playTrack w środku długiego zdarzenia dokłada catch-up i nie dubluje onsetu w S', async () => {
+      const fake = createFakeRuntime();
+      fake.queryEvents.mockReturnValue([longEvent, onsetAtSeek]);
+      fake.prepareEventSlice.mockImplementation(async (event, options) =>
+        event === longEvent ? slice(event, options.atCycle) : slice(event, options.atCycle),
+      );
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      const result = await engine.playTrack(plan, { startCycle: 2 });
+
+      expect(result).toEqual({ ok: true });
+      expect(fake.queryEvents).toHaveBeenCalledWith(
+        expect.anything(),
+        0,
+        2,
+        0.5,
+      );
+      expect(fake.prepareEventSlice).toHaveBeenCalledTimes(1);
+      expect(fake.prepareEventSlice).toHaveBeenCalledWith(longEvent, {
+        cps: 0.5,
+        atCycle: 2,
+        drySends: false,
+      });
+      const catchUp = [slice(longEvent, 2)];
+      expect(fake.timelinePattern).toHaveBeenCalledWith(
+        [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        6,
+        2,
+        catchUp,
+      );
+      expect(fake.playPattern).toHaveBeenCalledWith({
+        timeline: expect.objectContaining({ startCycle: 2, catchUp }),
+      });
+    });
+
+    it('seekTrack dogrywa aktywne zdarzenia i ogony bez rekompilacji', async () => {
+      const fake = createFakeRuntime();
+      fake.queryEvents.mockReturnValueOnce([]);
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      await engine.playTrack(plan);
+      fake.evaluate.mockClear();
+      fake.evaluatePattern.mockClear();
+      fake.timelinePattern.mockClear();
+      fake.playPattern.mockClear();
+      fake.queryEvents.mockReset();
+      fake.queryEvents.mockReturnValue([longEvent]);
+      fake.prepareEventSlice.mockImplementation(async (event, options) =>
+        slice(event, options.atCycle),
+      );
+      // longEvent trwa do 4, więc przy seeku na 2.5 musi zostać dograny
+      fake.queryEvents.mockReturnValue([{ ...longEvent, durationCycles: 4 }]);
+
+      const result = await engine.seekTrack(2);
+
+      expect(result).toEqual({ ok: true });
+      expect(fake.evaluate).not.toHaveBeenCalled();
+      expect(fake.evaluatePattern).not.toHaveBeenCalled();
+      const catchUp = [slice(longEvent, 2)];
+      expect(fake.timelinePattern).toHaveBeenCalledWith(
+        [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        6,
+        2,
+        catchUp,
+      );
+      expect(fake.playPattern).toHaveBeenCalledTimes(1);
+    });
+
+    it('pomija zdarzenia, których nie da się przygotować i nadal startuje', async () => {
+      const fake = createFakeRuntime();
+      fake.queryEvents.mockReturnValue([longEvent]);
+      fake.prepareEventSlice.mockRejectedValue(new Error('brak sampla'));
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      const result = await engine.playTrack(plan, { startCycle: 2 });
+
+      expect(result).toEqual({ ok: true });
+      expect(fake.timelinePattern).toHaveBeenCalledWith(expect.any(Array), 6, 2);
+      expect(fake.playPattern).toHaveBeenCalledTimes(1);
+    });
+
+    it('Stop w trakcie przygotowania catch-up nie uruchamia transportu', async () => {
+      let finishPrepare: (value: PreparedEventSlice | null) => void = () => {};
+      const fake = createFakeRuntime();
+      fake.queryEvents.mockReturnValue([longEvent]);
+      fake.prepareEventSlice.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishPrepare = resolve;
+          }),
+      );
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      const starting = engine.playTrack(plan, { startCycle: 2 });
+      await vi.waitFor(() => expect(fake.prepareEventSlice).toHaveBeenCalledTimes(1));
+      engine.stop();
+      finishPrepare(slice(longEvent, 2));
+
+      expect(await starting).toEqual({ ok: true });
+      expect(fake.playPattern).not.toHaveBeenCalled();
+    });
+  });
+
   describe('scrub', () => {
     const plan = {
       cpm: 30,
@@ -500,20 +633,47 @@ describe('AudioEngine', () => {
       clips: [{ start: 0, length: 6, blockIds: ['drums'] }],
       totalLength: 6,
     };
-    const events = [
-      { at: 0, durationCycles: 0.5, handle: 'a' },
-      { at: 1, durationCycles: 0.5, handle: 'b' },
-      { at: 2.4, durationCycles: 0.5, handle: 'c' },
-      { at: 3.5, durationCycles: 0.5, handle: 'd' },
-      { at: 5, durationCycles: 0.5, handle: 'e' },
+    type TestEvent = PatternEvent & { audibleEndCycles?: number };
+    const events: TestEvent[] = [
+      { at: 0, durationCycles: 4, handle: 'long' },
+      { at: 3, durationCycles: 0.5, handle: 'mid' },
+      { at: 5, durationCycles: 0.5, handle: 'short' },
     ];
 
-    function createScrubFake(startNow = 100) {
+    function createScrubFake(startNow = 100, initialEvents: TestEvent[] = events) {
       let currentNow = startNow;
+      let currentEvents = initialEvents;
       const fake = createFakeRuntime();
-      fake.queryScrubEvents.mockImplementation((_pattern, from, to) =>
-        events.filter((event) => event.at >= from && event.at <= to),
+      fake.queryEvents.mockImplementation((_pattern, from, to) =>
+        currentEvents
+          .filter(
+            (event) =>
+              event.at <= to + 1e-9 && event.at + event.durationCycles > from - 1e-9,
+          )
+          .sort((left, right) => left.at - right.at),
       );
+      fake.queryScrubEvents.mockImplementation((_pattern, from, to) =>
+        currentEvents
+          .filter((event) => event.at >= from - 1e-9 && event.at <= to + 1e-9)
+          .map((event) => ({
+            at: event.at,
+            durationCycles: event.durationCycles,
+            handle: event.handle,
+          })),
+      );
+      fake.prepareEventSlice.mockImplementation(async (event, options) => {
+        const testEvent = event as TestEvent;
+        const audibleEnd = testEvent.audibleEndCycles ?? event.at + event.durationCycles;
+        if (options.atCycle < event.at - 1e-9 || options.atCycle >= audibleEnd - 1e-9) {
+          return null;
+        }
+        return {
+          event,
+          value: { handle: event.handle, atCycle: options.atCycle },
+          holdCycles: Math.max(audibleEnd - options.atCycle, 0.001),
+          audibleEndCycles: audibleEnd,
+        };
+      });
       const engine = new AudioEngine({
         loadStrudel: async () => fake.runtime,
         now: () => currentNow,
@@ -524,13 +684,16 @@ describe('AudioEngine', () => {
         setNow: (value: number) => {
           currentNow = value;
         },
+        setEvents: (next: TestEvent[]) => {
+          currentEvents = next;
+        },
       };
     }
 
-    it('przygotowuje track, gra zaczepienie i nie uruchamia transportu', async () => {
+    it('przygotowuje track i zaczepia wycinek od pozycji kursora wewnątrz długiego zdarzenia', async () => {
       const { fake, engine } = createScrubFake();
 
-      expect(await engine.beginScrub(plan, 2.75)).toEqual({ ok: true });
+      expect(await engine.beginScrub(plan, 2.5)).toEqual({ ok: true });
 
       expect(fake.evaluatePattern).toHaveBeenCalledTimes(1);
       expect(fake.evaluate).not.toHaveBeenCalled();
@@ -541,63 +704,92 @@ describe('AudioEngine', () => {
       );
       expect(fake.playPattern).not.toHaveBeenCalled();
       expect(fake.beginScrubBus).toHaveBeenCalledTimes(1);
-      expect(fake.playScrubEvent).toHaveBeenCalledTimes(1);
-      expect(fake.playScrubEvent).toHaveBeenCalledWith(
-        { at: 2.4, durationCycles: 0.5, handle: 'c' },
-        expect.objectContaining({ cps: 0.5 }),
+      expect(fake.prepareEventSlice).toHaveBeenCalledWith(events[0], {
+        cps: 0.5,
+        atCycle: 2.5,
+        drySends: true,
+      });
+      const expectedSlice = {
+        event: events[0],
+        value: { handle: 'long', atCycle: 2.5 },
+        holdCycles: 1.5,
+        audibleEndCycles: 4,
+      };
+      expect(fake.playEventSlice).toHaveBeenCalledWith(
+        expectedSlice,
+        expect.objectContaining({
+          cps: 0.5,
+          atCycle: 2.5,
+          drySends: true,
+        }),
       );
     });
 
-    it('na ruch gra wybrany onset, pomija powtórzenia i reaguje na kierunek', async () => {
+    it('na ruch wewnątrz zdarzenia gra od nowej pozycji w przód i w tył', async () => {
       const { fake, engine, setNow } = createScrubFake();
-      await engine.beginScrub(plan, 2.75);
-      fake.playScrubEvent.mockClear();
-      fake.queryScrubEvents.mockClear();
+      await engine.beginScrub(plan, 1);
+      fake.playEventSlice.mockClear();
 
       setNow(200);
-      engine.updateScrub(3.6);
-      expect(fake.queryScrubEvents).toHaveBeenLastCalledWith(
-        expect.anything(),
-        2.75,
-        3.6,
-        0.5,
-      );
-      expect(fake.playScrubEvent).toHaveBeenLastCalledWith(
-        { at: 3.5, durationCycles: 0.5, handle: 'd' },
-        expect.anything(),
+      engine.updateScrub(2.5);
+      await vi.waitFor(() =>
+        expect(fake.playEventSlice).toHaveBeenLastCalledWith(
+          expect.objectContaining({ value: { handle: 'long', atCycle: 2.5 } }),
+          expect.anything(),
+        ),
       );
 
-      fake.playScrubEvent.mockClear();
+      fake.playEventSlice.mockClear();
       setNow(300);
-      engine.updateScrub(2);
-      expect(fake.playScrubEvent).toHaveBeenCalledWith(
-        { at: 2.4, durationCycles: 0.5, handle: 'c' },
-        expect.anything(),
+      engine.updateScrub(1.5);
+      await vi.waitFor(() =>
+        expect(fake.playEventSlice).toHaveBeenLastCalledWith(
+          expect.objectContaining({ value: { handle: 'long', atCycle: 1.5 } }),
+          expect.anything(),
+        ),
       );
-
-      fake.playScrubEvent.mockClear();
-      setNow(400);
-      engine.updateScrub(2);
-      expect(fake.playScrubEvent).not.toHaveBeenCalled();
-      expect(fake.playPattern).not.toHaveBeenCalled();
-      expect(fake.evaluatePattern).toHaveBeenCalledTimes(1);
     });
 
     it('ogranicza częstotliwość triggerów, ale nadal przesuwa kursor', async () => {
       const { fake, engine, setNow } = createScrubFake(100);
-      await engine.beginScrub(plan, 0.1);
-      fake.playScrubEvent.mockClear();
+      await engine.beginScrub(plan, 1);
+      fake.playEventSlice.mockClear();
 
       setNow(120);
-      engine.updateScrub(1.1);
-      expect(fake.playScrubEvent).not.toHaveBeenCalled();
+      engine.updateScrub(2);
+      await Promise.resolve();
+      expect(fake.playEventSlice).not.toHaveBeenCalled();
 
       setNow(140);
       engine.updateScrub(2.5);
-      expect(fake.playScrubEvent).toHaveBeenCalledWith(
-        { at: 2.4, durationCycles: 0.5, handle: 'c' },
-        expect.anything(),
+      await vi.waitFor(() =>
+        expect(fake.playEventSlice).toHaveBeenCalledWith(
+          expect.objectContaining({ value: { handle: 'long', atCycle: 2.5 } }),
+          expect.anything(),
+        ),
       );
+    });
+
+    it('w przerwie wraca do przekroczonego onsetu, a wejście w ciszę wycisza wycinek', async () => {
+      const { fake, engine, setNow } = createScrubFake();
+      await engine.beginScrub(plan, 1);
+      fake.playEventSlice.mockClear();
+
+      setNow(200);
+      engine.updateScrub(4.5);
+      await vi.waitFor(() =>
+        expect(fake.playEventSlice).toHaveBeenLastCalledWith(
+          expect.objectContaining({ value: { handle: 'mid', atCycle: 3 } }),
+          expect.objectContaining({ atCycle: 3 }),
+        ),
+      );
+
+      fake.playEventSlice.mockClear();
+      fake.stopScrubSlice.mockClear();
+      setNow(300);
+      engine.updateScrub(4.8);
+      await vi.waitFor(() => expect(fake.stopScrubSlice).toHaveBeenCalledTimes(1));
+      expect(fake.playEventSlice).not.toHaveBeenCalled();
     });
 
     it('pozwala odczytać zaczepienie przed przygotowaniem i gra je po gotowości', async () => {
@@ -610,37 +802,50 @@ describe('AudioEngine', () => {
             }),
         ),
       });
-      fake.queryScrubEvents.mockImplementation((_pattern, from, to) =>
-        events.filter((event) => event.at >= from && event.at <= to),
+      fake.queryEvents.mockImplementation((_pattern, from, to) =>
+        events.filter(
+          (event) => event.at <= to + 1e-9 && event.at + event.durationCycles > from - 1e-9,
+        ),
       );
+      fake.queryScrubEvents.mockImplementation((_pattern, from, to) =>
+        events
+          .filter((event) => event.at >= from - 1e-9 && event.at <= to + 1e-9)
+          .map((event) => ({
+            at: event.at,
+            durationCycles: event.durationCycles,
+            handle: event.handle,
+          })),
+      );
+      fake.prepareEventSlice.mockImplementation(async (event, options) => ({
+        event,
+        value: { handle: event.handle, atCycle: options.atCycle },
+        holdCycles: 1,
+        audibleEndCycles: event.at + event.durationCycles,
+      }));
       const engine = new AudioEngine({ loadStrudel: async () => fake.runtime, now: () => 100 });
 
       const starting = engine.beginScrub(plan, 1);
       await vi.waitFor(() => expect(fake.evaluatePattern).toHaveBeenCalledTimes(1));
-      engine.updateScrub(3.6);
+      engine.updateScrub(2.5);
       resolvePattern({ pattern: 1 });
 
       expect(await starting).toEqual({ ok: true });
       expect(fake.beginScrubBus).toHaveBeenCalledTimes(1);
-      expect(fake.playScrubEvent).toHaveBeenCalledWith(
-        { at: 3.5, durationCycles: 0.5, handle: 'd' },
+      expect(fake.playEventSlice).toHaveBeenCalledWith(
+        expect.objectContaining({ value: { handle: 'long', atCycle: 2.5 } }),
         expect.anything(),
       );
     });
 
     it('współdzieli przygotowaną sesję z odtwarzaniem i nie rekompiluje przy ruchu', async () => {
-      const fake = createFakeRuntime();
-      fake.queryScrubEvents.mockImplementation((_pattern, from, to) =>
-        events.filter((event) => event.at >= from && event.at <= to),
-      );
-      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime, now: () => 100 });
+      const { fake, engine, setNow } = createScrubFake();
       await engine.playTrack(plan);
       fake.evaluate.mockClear();
       fake.evaluatePattern.mockClear();
       fake.playPattern.mockClear();
       fake.hush.mockClear();
 
-      const starting = engine.beginScrub(plan, 4);
+      const starting = engine.beginScrub(plan, 2.5);
       fake.currentCycle.mockReturnValue(1);
       expect(engine.getTrackPosition()).toBeNull();
       expect(await starting).toEqual({ ok: true });
@@ -650,36 +855,29 @@ describe('AudioEngine', () => {
       expect(fake.evaluatePattern).not.toHaveBeenCalled();
       expect(fake.playPattern).not.toHaveBeenCalled();
       expect(fake.beginScrubBus).toHaveBeenCalledTimes(1);
-      expect(fake.playScrubEvent).toHaveBeenCalledWith(
-        { at: 3.5, durationCycles: 0.5, handle: 'd' },
+      expect(fake.playEventSlice).toHaveBeenCalledWith(
+        expect.objectContaining({ value: { handle: 'long', atCycle: 2.5 } }),
         expect.anything(),
       );
 
       engine.endScrub();
       expect(fake.endScrubBus).toHaveBeenCalledTimes(1);
-      const seek = engine.seekTrack(2);
-      expect(await seek).toEqual({ ok: true });
-      expect(fake.playPattern).toHaveBeenCalledTimes(1);
-      expect(fake.evaluatePattern).not.toHaveBeenCalled();
-      expect(fake.playPattern).toHaveBeenCalledWith({
-        timeline: {
-          clips: [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
-          totalLength: 6,
-          startCycle: 2,
-        },
-      });
+      setNow(200);
+      engine.updateScrub(4);
+      await Promise.resolve();
+      expect(fake.playEventSlice).toHaveBeenCalledTimes(1);
     });
 
     it('reuse przygotowanego tracka po Stopie i po kolejnym scrubie', async () => {
       const { fake, engine } = createScrubFake();
-      await engine.beginScrub(plan, 2.75);
+      await engine.beginScrub(plan, 2.5);
       engine.endScrub();
       engine.stop();
       fake.evaluatePattern.mockClear();
       fake.timelinePattern.mockClear();
       fake.beginScrubBus.mockClear();
 
-      expect(await engine.beginScrub(plan, 2.75)).toEqual({ ok: true });
+      expect(await engine.beginScrub(plan, 2.5)).toEqual({ ok: true });
       expect(fake.evaluatePattern).not.toHaveBeenCalled();
       expect(fake.timelinePattern).not.toHaveBeenCalled();
       expect(fake.beginScrubBus).toHaveBeenCalledTimes(1);
@@ -711,9 +909,6 @@ describe('AudioEngine', () => {
             }),
         ),
       });
-      fake.queryScrubEvents.mockImplementation((_pattern, from, to) =>
-        events.filter((event) => event.at >= from && event.at <= to),
-      );
       const engine = new AudioEngine({ loadStrudel: async () => fake.runtime, now: () => 100 });
 
       const starting = engine.beginScrub(plan, 2);
@@ -723,7 +918,7 @@ describe('AudioEngine', () => {
 
       expect(await starting).toEqual({ ok: true });
       expect(fake.beginScrubBus).not.toHaveBeenCalled();
-      expect(fake.playScrubEvent).not.toHaveBeenCalled();
+      expect(fake.playEventSlice).not.toHaveBeenCalled();
       expect(engine.getTrackPosition()).toBeNull();
     });
 
@@ -741,7 +936,7 @@ describe('AudioEngine', () => {
       });
       expect(fake.beginScrubBus).not.toHaveBeenCalled();
       engine.updateScrub(2);
-      expect(fake.queryScrubEvents).not.toHaveBeenCalled();
+      expect(fake.queryEvents).not.toHaveBeenCalled();
     });
 
     it('nie przyjmuje planu bez bloków', async () => {
@@ -764,9 +959,17 @@ describe('AudioEngine', () => {
             }),
         ),
       });
-      fake.queryScrubEvents.mockImplementation((_pattern, from, to) =>
-        events.filter((event) => event.at >= from && event.at <= to),
+      fake.queryEvents.mockImplementation((_pattern, from, to) =>
+        events
+          .filter((event) => event.at <= to + 1e-9 && event.at + event.durationCycles > from - 1e-9)
+          .sort((left, right) => left.at - right.at),
       );
+      fake.prepareEventSlice.mockImplementation(async (event, options) => ({
+        event,
+        value: { handle: event.handle, atCycle: options.atCycle },
+        holdCycles: 1,
+        audibleEndCycles: event.at + event.durationCycles,
+      }));
       const engine = new AudioEngine({ loadStrudel: async () => fake.runtime, now: () => 100 });
 
       const playing = engine.playTrack(plan);
@@ -784,14 +987,42 @@ describe('AudioEngine', () => {
 
     it('Stop w trakcie scrubu odcina magistralę i blokuje spóźnione wywołania', async () => {
       const { fake, engine } = createScrubFake();
-      await engine.beginScrub(plan, 2.75);
-      const calls = fake.queryScrubEvents.mock.calls.length;
+      await engine.beginScrub(plan, 2.5);
+      const calls = fake.queryEvents.mock.calls.length;
       engine.stop();
 
       expect(fake.endScrubBus).toHaveBeenCalledTimes(1);
       engine.updateScrub(4);
-      expect(fake.queryScrubEvents).toHaveBeenCalledTimes(calls);
+      expect(fake.queryEvents).toHaveBeenCalledTimes(calls);
+      expect(fake.playEventSlice).toHaveBeenCalledTimes(1);
       expect(fake.playPattern).not.toHaveBeenCalled();
+    });
+
+    it('endScrub w trakcie asynchronicznego przygotowania wycinka nie odtwarza go', async () => {
+      let finishPrepare: (value: PreparedEventSlice | null) => void = () => {};
+      const { fake, engine, setNow } = createScrubFake();
+      await engine.beginScrub(plan, 1);
+      fake.playEventSlice.mockClear();
+      fake.prepareEventSlice.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishPrepare = resolve;
+          }),
+      );
+
+      setNow(200);
+      engine.updateScrub(2.5);
+      await vi.waitFor(() => expect(fake.prepareEventSlice).toHaveBeenCalledTimes(2));
+      engine.endScrub();
+      finishPrepare({
+        event: events[0],
+        value: { handle: 'long', atCycle: 2.5 },
+        holdCycles: 1.5,
+        audibleEndCycles: 4,
+      });
+      await Promise.resolve();
+
+      expect(fake.playEventSlice).not.toHaveBeenCalled();
     });
   });
 });
