@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { validateTrackForSave } from '../domain/track';
 import {
   addSectionDraft,
+  applyTrackIdFromName,
   buildTrackFromDraft,
   draftFromTrack,
   draftTimelineLength,
@@ -13,6 +14,8 @@ import {
   toggleSectionBlock,
   trackDraftSignature,
   updateSection,
+  updateTrackId,
+  updateTrackName,
   type TrackDraft,
 } from './trackDraft';
 
@@ -97,5 +100,21 @@ describe('trackDraft', () => {
     expect(next.sections[0].blocks).toEqual([]);
     next = toggleSectionBlock(next, 0, 'bass');
     expect(next.sections[0].blocks).toEqual(['bass']);
+  });
+
+  it('proponuje id z nazwy nowego tracka, dopóki użytkownik go nie zmieni', () => {
+    const fresh = draftFromTrack(
+      buildTrackFromDraft({ ...draft(), id: 'nowy-track', name: 'Nowy track' }),
+      null,
+    );
+    const named = updateTrackName(fresh, 'Slow Dream Piano');
+    expect(named.id).toBe('slow-dream-piano');
+
+    const manual = updateTrackId(named, 'wlasne-id');
+    expect(updateTrackName(manual, 'Inna Nazwa').id).toBe('wlasne-id');
+    expect(applyTrackIdFromName(updateTrackName(manual, 'Inna Nazwa')).id).toBe('inna-nazwa');
+
+    const existing = draftFromTrack(buildTrackFromDraft({ ...draft(), name: 'Set' }));
+    expect(updateTrackName(existing, 'Slow Dream Piano').id).toBe('set');
   });
 });

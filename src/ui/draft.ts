@@ -1,5 +1,7 @@
-import type { Block } from '../domain/block';
+import { slugify, type Block } from '../domain/block';
 import { bpmToCpm, cpmToBpm, formatTempo, isValidTempo } from '../domain/tempo';
+
+export const DEFAULT_BLOCK_ID = 'nowy-blok';
 
 export interface BlockDraft {
   block: Block;
@@ -8,6 +10,31 @@ export interface BlockDraft {
   bpmText: string;
   cpmText: string;
   bpmOverridden: boolean;
+  idAuto?: boolean;
+}
+
+export function suggestBlockId(name: string): string {
+  return slugify(name, DEFAULT_BLOCK_ID);
+}
+
+export function updateBlockName(draft: BlockDraft, name: string): BlockDraft {
+  const block = { ...draft.block, name };
+  if (draft.idAuto) {
+    block.id = suggestBlockId(name);
+  }
+  return { ...draft, block };
+}
+
+export function updateBlockId(draft: BlockDraft, id: string): BlockDraft {
+  return { ...draft, idAuto: false, block: { ...draft.block, id } };
+}
+
+export function applyBlockIdFromName(draft: BlockDraft): BlockDraft {
+  return {
+    ...draft,
+    idAuto: true,
+    block: { ...draft.block, id: suggestBlockId(draft.block.name) },
+  };
 }
 
 export function draftFromBlock(block: Block, originalId: string | null = block.id): BlockDraft {
@@ -29,6 +56,7 @@ export function draftFromBlock(block: Block, originalId: string | null = block.i
     bpmText,
     cpmText: cpm !== undefined ? formatTempo(cpm) : '',
     bpmOverridden,
+    idAuto: originalId === null,
   };
 }
 

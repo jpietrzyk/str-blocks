@@ -1,6 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { createBlockTemplate } from '../domain/block';
-import { buildDraftBlock, draftFromBlock, draftSignature, parseBpmInput, parseCpmInput, parseTagInput, resetBpmOverride, updateBpmText, updateCpmText } from './draft';
+import {
+  applyBlockIdFromName,
+  buildDraftBlock,
+  draftFromBlock,
+  draftSignature,
+  parseBpmInput,
+  parseCpmInput,
+  parseTagInput,
+  resetBpmOverride,
+  updateBlockId,
+  updateBlockName,
+  updateBpmText,
+  updateCpmText,
+} from './draft';
 import { collectTags, filterBlocks, sortBlocks } from './listFilters';
 
 describe('draft helpers', () => {
@@ -72,6 +85,20 @@ describe('draft helpers', () => {
     const base = draftFromBlock(createBlockTemplate('beat', 'Beat'));
     const changed = { ...base, bpmText: '120' };
     expect(draftSignature(base)).not.toBe(draftSignature(changed));
+  });
+
+  it('proponuje id z nazwy nowego bloku, dopóki użytkownik go nie zmieni', () => {
+    const fresh = draftFromBlock(createBlockTemplate('nowy-blok', 'Nowy blok'), null);
+    const named = updateBlockName(fresh, 'Slow Dream Piano');
+    expect(named.block.id).toBe('slow-dream-piano');
+    expect(updateBlockName(named, 'Żółć i Ćma').block.id).toBe('zolc-i-cma');
+
+    const manual = updateBlockId(named, 'wlasne-id');
+    expect(updateBlockName(manual, 'Inna Nazwa').block.id).toBe('wlasne-id');
+    expect(applyBlockIdFromName(updateBlockName(manual, 'Inna Nazwa')).block.id).toBe('inna-nazwa');
+
+    const existing = draftFromBlock(createBlockTemplate('beat', 'Beat'));
+    expect(updateBlockName(existing, 'Slow Dream Piano').block.id).toBe('beat');
   });
 });
 
