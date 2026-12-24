@@ -1,3 +1,13 @@
+import {
+  BUFFER_CACHE_MAX_BYTES,
+  BUFFER_CACHE_MAX_ENTRIES,
+  bufferCacheKey,
+  extrapolateBufferCycle,
+  normalizeBufferTransform,
+  resolveBufferRenderPlan,
+  type BufferRenderRange,
+  type BufferTransform,
+} from '../domain/bufferPlayback';
 import { isValidStartCycle, timelinePosition, type PlaybackPosition } from '../domain/playback';
 import {
   RETRIGGER_MAX_EVENTS,
@@ -24,6 +34,7 @@ import type {
   PlayTrackOptions,
   PreparedEffectTail,
   PreparedEventSlice,
+  RenderedTimelineBuffer,
   ScrubEvent,
   StrudelRuntime,
 } from './types';
@@ -51,6 +62,19 @@ interface PreparedTrack {
 interface TrackSession {
   prepared: PreparedTrack;
   startCycle: number;
+  mode: 'live' | 'buffer';
+  buffer?: {
+    range: BufferRenderRange;
+    transform: BufferTransform;
+    rendered: RenderedTimelineBuffer;
+  };
+}
+
+interface BufferCacheEntry {
+  key: string;
+  rendered: RenderedTimelineBuffer;
+  bytes: number;
+  lastUsed: number;
 }
 
 interface ScrubState {
@@ -81,6 +105,10 @@ export class AudioEngine {
   private preparedTrack: PreparedTrack | null = null;
   private trackSession: TrackSession | null = null;
   private scrub: ScrubState | null = null;
+  private bufferCache = new Map<string, BufferCacheEntry>();
+  private bufferCacheBytes = 0;
+  private bufferCacheStamp = 0;
+  private bufferVoiceActive = false;
 
   constructor(deps: AudioEngineDeps = {}) {
     this.loadStrudel =
@@ -120,8 +148,37 @@ export class AudioEngine {
     if (!isValidStartCycle(startCycle, plan.totalLength)) {
       return Promise.resolve({ ok: false, error: this.invalidStartMessage(plan.totalLength) });
     }
+    let bufferConfig: { range: BufferRenderRange; transform: BufferTransform } | null = null;
+    if (options.buffer) {
+      const range = options.buffer.range ?? {
+        fromCycle: 0,
+        toCycle: plan.totalLength,
+      };
+      const resolved = resolveBufferRenderPlan(
+        range,
+        plan.totalLength,
+        cpmToCps(plan.cpm),
+      );
+      if (!resolved.ok) {
+        return Promise.resolve({ ok: false, error: resolved.error });
+      }
+      const normalizedRange: BufferRenderRange = {
+        fromCycle: range.fromCycle,
+        toCycle: range.toCycle,
+      };
+      if (startCycle < normalizedRange.fromCycle || startCycle >= normalizedRange.toCycle) {
+        return Promise.resolve({
+          ok: false,
+          error: 'Cykl startowy musi należeć do wybranego wycinka bufora.',
+        });
+      }
+      bufferConfig = {
+        range: normalizedRange,
+        transform: normalizeBufferTransform(options.buffer.transform),
+      };
+    }
     const token = ++this.playToken;
-    return this.enqueue(() => this.performPlayTrack(token, plan, startCycle));
+    return this.enqueue(() => this.performPlayTrack(token, plan, startCycle, bufferConfig));
   }
 
   seekTrack(cycle: number): Promise<PlayResult> {
@@ -137,7 +194,33 @@ export class AudioEngine {
       });
     }
     const token = ++this.playToken;
+    if (session.mode === 'buffer' && session.buffer) {
+      const clamped = Math.max(
+        session.buffer.range.fromCycle,
+        Math.min(cycle, session.buffer.range.toCycle - 1),
+      );
+      return this.enqueue(() => this.performSeekBufferTrack(token, clamped));
+    }
     return this.enqueue(() => this.performSeekTrack(token, cycle));
+  }
+
+  updateTrackTransform(transform: BufferTransform): void {
+    const session = this.trackSession;
+    if (!session || session.mode !== 'buffer' || !session.buffer) {
+      return;
+    }
+    const normalized = normalizeBufferTransform(transform);
+    session.buffer.transform = normalized;
+    try {
+      this.strudel?.updateBufferPlayback(normalized);
+    } catch (error) {
+      console.warn('Nie udało się zaktualizować przekształcenia bufora', error);
+    }
+  }
+
+  clearBufferCache(): void {
+    this.bufferCache.clear();
+    this.bufferCacheBytes = 0;
   }
 
   beginScrub(plan: TrackPlaybackPlan, cycle: number): Promise<PlayResult> {
@@ -156,6 +239,7 @@ export class AudioEngine {
     if (this.trackSession && this.trackSession.prepared.signature !== signature) {
       this.trackSession = null;
     }
+    this.stopBufferVoice();
     this.hush();
     this.lastEvalError = null;
     const scrub: ScrubState = {
@@ -219,6 +303,21 @@ export class AudioEngine {
     if (!session || !this.strudel) {
       return null;
     }
+    if (session.mode === 'buffer' && session.buffer) {
+      const anchor = this.strudel.getBufferPlaybackPosition();
+      if (!anchor) {
+        return null;
+      }
+      return {
+        cycle: extrapolateBufferCycle(
+          anchor,
+          this.now(),
+          cpmToCps(session.prepared.cpm),
+          session.buffer.range,
+        ),
+        totalLength: session.prepared.totalLength,
+      };
+    }
     const schedulerCycle = this.strudel.currentCycle();
     if (schedulerCycle === null) {
       return null;
@@ -237,7 +336,17 @@ export class AudioEngine {
     this.playToken += 1;
     this.endScrub();
     this.trackSession = null;
+    this.stopBufferVoice();
     this.hush();
+  }
+
+  private stopBufferVoice(): void {
+    this.bufferVoiceActive = false;
+    try {
+      this.strudel?.stopBufferPlayback();
+    } catch (error) {
+      console.warn('Nie udało się zatrzymać głosu bufora', error);
+    }
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -269,6 +378,7 @@ export class AudioEngine {
     this.lastEvalError = null;
     this.trackSession = null;
     this.preparedTrack = null;
+    this.stopBufferVoice();
     this.hush();
     this.resetOrbitEffects();
     try {
@@ -304,6 +414,7 @@ export class AudioEngine {
     token: number,
     plan: TrackPlaybackPlan,
     startCycle: number,
+    bufferConfig: { range: BufferRenderRange; transform: BufferTransform } | null,
   ): Promise<PlayResult> {
     if (token !== this.playToken) {
       return { ok: true };
@@ -323,6 +434,7 @@ export class AudioEngine {
 
     this.lastEvalError = null;
     this.trackSession = null;
+    this.stopBufferVoice();
     this.hush();
     try {
       await strudel.evaluate(`setcps(${cpmToCps(plan.cpm)})`, false);
@@ -350,6 +462,51 @@ export class AudioEngine {
       }
 
       const prepared = preparedResult.prepared;
+      if (bufferConfig) {
+        const rendered = await this.ensureRenderedBuffer(
+          strudel,
+          prepared,
+          bufferConfig.range,
+          () => token !== this.playToken,
+        );
+        if (token !== this.playToken) {
+          return { ok: true };
+        }
+        if (!rendered) {
+          this.trackSession = null;
+          return { ok: false, error: 'Nie udało się wyrenderować bufora timeline\u2019u.' };
+        }
+        this.stopBufferVoice();
+        this.hush();
+        this.resetOrbitEffects();
+        try {
+          await strudel.startBufferPlayback(rendered, {
+            startCycle,
+            transform: bufferConfig.transform,
+          });
+        } catch (error) {
+          this.trackSession = null;
+          this.stopBufferVoice();
+          return { ok: false, error: errorMessage(error) };
+        }
+        if (token !== this.playToken) {
+          this.stopBufferVoice();
+          return { ok: true };
+        }
+        this.bufferVoiceActive = true;
+        this.trackSession = {
+          prepared,
+          startCycle,
+          mode: 'buffer',
+          buffer: {
+            range: bufferConfig.range,
+            transform: bufferConfig.transform,
+            rendered,
+          },
+        };
+        return { ok: true };
+      }
+      this.stopBufferVoice();
       const catchUp = await this.prepareCatchUp(prepared, startCycle, () => token !== this.playToken);
       if (token !== this.playToken) {
         return { ok: true };
@@ -379,7 +536,7 @@ export class AudioEngine {
       if (this.lastEvalError) {
         return { ok: false, error: errorMessage(this.lastEvalError) };
       }
-      this.trackSession = { prepared, startCycle };
+      this.trackSession = { prepared, startCycle, mode: 'live' };
       return { ok: true };
     } catch (error) {
       if (token !== this.playToken) {
@@ -435,7 +592,7 @@ export class AudioEngine {
         this.trackSession = null;
         return { ok: false, error: errorMessage(this.lastEvalError) };
       }
-      this.trackSession = { ...session, startCycle: cycle };
+      this.trackSession = { ...session, startCycle: cycle, mode: 'live' };
       return { ok: true };
     } catch (error) {
       if (token !== this.playToken) {
@@ -446,6 +603,101 @@ export class AudioEngine {
       this.hush();
       return { ok: false, error: errorMessage(error) };
     }
+  }
+
+  private async performSeekBufferTrack(token: number, cycle: number): Promise<PlayResult> {
+    if (token !== this.playToken) {
+      return { ok: true };
+    }
+    const strudel = this.strudel;
+    const session = this.trackSession;
+    if (!strudel || !session || session.mode !== 'buffer' || !session.buffer) {
+      return { ok: false, error: 'Brak aktywnego bufora do przewinięcia.' };
+    }
+    this.lastEvalError = null;
+    try {
+      if (this.bufferVoiceActive) {
+        strudel.seekBufferPlayback(cycle);
+      } else {
+        await strudel.startBufferPlayback(session.buffer.rendered, {
+          startCycle: cycle,
+          transform: session.buffer.transform,
+        });
+        if (token !== this.playToken) {
+          this.stopBufferVoice();
+          return { ok: true };
+        }
+        this.bufferVoiceActive = true;
+      }
+      if (token !== this.playToken) {
+        return { ok: true };
+      }
+      this.trackSession = {
+        ...session,
+        startCycle: cycle,
+        buffer: { ...session.buffer },
+      };
+      return { ok: true };
+    } catch (error) {
+      this.bufferVoiceActive = false;
+      this.trackSession = null;
+      this.stopBufferVoice();
+      return { ok: false, error: errorMessage(error) };
+    }
+  }
+
+  private async ensureRenderedBuffer(
+    strudel: StrudelRuntime,
+    prepared: PreparedTrack,
+    range: BufferRenderRange,
+    isCancelled: () => boolean,
+  ): Promise<RenderedTimelineBuffer | null> {
+    const cps = cpmToCps(prepared.cpm);
+    const sampleRate = strudel.bufferSampleRate();
+    const key = bufferCacheKey(prepared.signature, prepared.cpm, range, sampleRate);
+    const cached = this.bufferCache.get(key);
+    if (cached) {
+      cached.lastUsed = ++this.bufferCacheStamp;
+      return cached.rendered;
+    }
+    let rendered: RenderedTimelineBuffer | null;
+    try {
+      rendered = await strudel.renderTimelineBuffer(this.basePatternFor(prepared, strudel), {
+        cps,
+        fromCycle: range.fromCycle,
+        toCycle: range.toCycle,
+        isCancelled,
+      });
+    } catch (error) {
+      console.warn('Nie udało się wyrenderować bufora timeline', error);
+      return null;
+    }
+    if (!rendered || isCancelled()) {
+      return null;
+    }
+    const bytes =
+      rendered.buffer.length * Math.max(1, rendered.buffer.numberOfChannels) * 4;
+    this.bufferCache.set(key, {
+      key,
+      rendered,
+      bytes,
+      lastUsed: ++this.bufferCacheStamp,
+    });
+    this.bufferCacheBytes += bytes;
+    while (
+      this.bufferCache.size > BUFFER_CACHE_MAX_ENTRIES ||
+      (this.bufferCacheBytes > BUFFER_CACHE_MAX_BYTES && this.bufferCache.size > 1)
+    ) {
+      const oldest = Array.from(this.bufferCache.values()).sort(
+        (left, right) => left.lastUsed - right.lastUsed,
+      )[0];
+      if (!oldest) {
+        break;
+      }
+      this.bufferCache.delete(oldest.key);
+      this.bufferCacheBytes = Math.max(0, this.bufferCacheBytes - oldest.bytes);
+    }
+    return rendered;
   }
 
   private async performBeginScrub(

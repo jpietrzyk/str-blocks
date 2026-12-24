@@ -65,13 +65,27 @@ import {
   sampleSliceSeconds,
 } from '../domain/retrigger';
 import { SCRUB_BUS_FADE_MS, SCRUB_LEAD_SECONDS } from '../domain/scrub';
+import {
+  BUFFER_RENDER_MAX_EVENTS,
+  bufferCycleToSeconds,
+  foldTailIntoLoop,
+  normalizeBufferPeak,
+  normalizeBufferTransform,
+  resolveBufferRenderPlan,
+  type BufferPlaybackAnchor,
+  type BufferTransform,
+} from '../domain/bufferPlayback';
 import { prebakeSounds } from './prebake';
+import bufferPlayerWorkletUrl from './bufferPlayer.worklet.ts?worker&url';
 import type {
+  BufferPlaybackOptions,
+  BufferRenderOptions,
   EffectTailRenderOptions,
   PatternClip,
   PatternEvent,
   PreparedEffectTail,
   PreparedEventSlice,
+  RenderedTimelineBuffer,
   RetriggerOptions,
   ScrubEvent,
   StrudelInitOptions,
@@ -83,6 +97,11 @@ let initDone: Promise<unknown> | null = null;
 let configured = false;
 let liveAudioContext: AudioContext | null = null;
 let activeEffectRender: Promise<void> | null = null;
+let bufferPlaybackVoice: BufferPlaybackVoice | null = null;
+let bufferPlaybackGeneration = 0;
+let bufferPlaybackAnchor: BufferPlaybackAnchor | null = null;
+let bufferWorkletContext: AudioContext | null = null;
+let bufferWorkletLoad: Promise<void> | null = null;
 
 interface ScrubVoice {
   orbitNumber: number;
@@ -90,6 +109,16 @@ interface ScrubVoice {
   gain: GainNode;
   context: AudioContext;
   controller: AudioControllerLike;
+}
+
+interface BufferPlaybackVoice {
+  node: AudioWorkletNode;
+  gain: GainNode;
+  context: AudioContext;
+  buffer: RenderedTimelineBuffer;
+  transform: BufferTransform;
+  generation: number;
+  lengthSeconds: number;
 }
 
 interface EffectTailSoundSpec {
@@ -1774,6 +1803,742 @@ async function prepareEventSliceGlobal(
   }
 }
 
+
+interface BufferScheduleEntry {
+  timeSeconds: number;
+  value: Record<string, unknown>;
+  durationSeconds: number;
+  cycle: number;
+}
+
+class BufferRenderOrbit {
+  readonly audioContext: OfflineContextLike;
+  readonly output: GainNode;
+  readonly summingNode: GainNode;
+  delayNode?: FeedbackDelayLike;
+  reverbNode?: ReverbNodeLike;
+  private reverbGenerationPending = false;
+  private reverbGenerationPrevious: AudioBuffer | null = null;
+
+  constructor(audioContext: OfflineContextLike) {
+    this.audioContext = audioContext;
+    this.output = new GainNode(audioContext, {
+      gain: 1,
+      channelCount: 2,
+      channelCountMode: 'explicit',
+    });
+    this.summingNode = new GainNode(audioContext, {
+      gain: 1,
+      channelCount: 2,
+      channelCountMode: 'explicit',
+    });
+    this.summingNode.connect(this.output);
+    this.output.connect(audioContext.destination);
+  }
+
+  getDelay(delaytime = 0, feedback = 0.5, t = 0): FeedbackDelayLike {
+    const clampedFeedback = Math.min(0.98, Math.max(0, feedback));
+    if (this.delayNode == null) {
+      this.delayNode = this.audioContext.createFeedbackDelay(1, delaytime, clampedFeedback);
+      this.delayNode.connect(this.summingNode);
+      this.delayNode.start?.(t);
+    }
+    if (this.delayNode.delayTime.value !== delaytime) {
+      this.delayNode.delayTime.setValueAtTime(delaytime, t);
+    }
+    if (this.delayNode.feedback.value !== clampedFeedback) {
+      this.delayNode.feedback.setValueAtTime(clampedFeedback, t);
+    }
+    return this.delayNode;
+  }
+
+  getReverb(
+    duration?: number,
+    fade?: number,
+    lp?: number,
+    dim?: number,
+    ir?: AudioBuffer,
+    irspeed?: number,
+    irbegin?: number,
+  ): ReverbNodeLike {
+    if (this.reverbNode == null) {
+      this.reverbNode = this.audioContext.createReverb(
+        duration,
+        fade,
+        lp,
+        dim,
+        ir,
+        irspeed,
+        irbegin,
+      );
+      this.reverbNode.connect(this.summingNode);
+      this.reverbGenerationPending = ir == null && this.reverbNode.buffer == null;
+      this.reverbGenerationPrevious = this.reverbNode.buffer;
+    }
+    const node = this.reverbNode;
+    if (
+      hasChanged(duration, node.duration) ||
+      hasChanged(fade, node.fade) ||
+      hasChanged(lp, node.lp) ||
+      hasChanged(dim, node.dim) ||
+      hasChanged(irspeed, node.irspeed) ||
+      hasChanged(irbegin, node.irbegin) ||
+      node.ir !== ir
+    ) {
+      this.reverbGenerationPrevious = node.buffer;
+      this.reverbGenerationPending = ir == null;
+      node.generate?.(duration, fade, lp, dim, ir, irspeed, irbegin);
+      if (ir != null || node.buffer !== this.reverbGenerationPrevious) {
+        this.reverbGenerationPending = false;
+      }
+    }
+    return node;
+  }
+
+  private isReverbReady(): boolean {
+    const node = this.reverbNode;
+    if (!node) {
+      return true;
+    }
+    if (!this.reverbGenerationPending) {
+      return Boolean(node.buffer);
+    }
+    if (!node.buffer) {
+      return false;
+    }
+    return node.buffer !== this.reverbGenerationPrevious;
+  }
+
+  async waitForReverb(isCancelled?: () => boolean): Promise<boolean> {
+    const deadline = Date.now() + EFFECT_TAIL_REVERB_WAIT_MS;
+    while (!this.isReverbReady()) {
+      if (isCancelled?.() || Date.now() > deadline) {
+        return false;
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 10);
+      });
+    }
+    this.reverbGenerationPending = false;
+    return true;
+  }
+
+  sendDelay(node: AudioNode, amount: number): GainNode {
+    const send = this.audioContext.createGain();
+    send.gain.value = amount;
+    node.connect(send);
+    if (this.delayNode) {
+      send.connect(this.delayNode);
+    }
+    return send;
+  }
+
+  sendReverb(node: AudioNode, amount: number): GainNode {
+    const send = this.audioContext.createGain();
+    send.gain.value = amount;
+    node.connect(send);
+    if (this.reverbNode) {
+      send.connect(this.reverbNode);
+    }
+    return send;
+  }
+
+  connectToOutput(node: AudioNode): void {
+    node.connect(this.output);
+  }
+
+  duck(): void {
+    void 0;
+  }
+
+  getDjf(): GainNode {
+    const gain = this.audioContext.createGain();
+    gain.connect(this.summingNode);
+    return gain;
+  }
+
+  disconnect(): void {
+    try {
+      this.output.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.summingNode.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.delayNode?.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      this.reverbNode?.disconnect();
+    } catch {
+      void 0;
+    }
+  }
+}
+
+class BufferRenderController {
+  readonly audioContext: OfflineContextLike;
+  readonly nodes: Record<number, BufferRenderOrbit> = {};
+  readonly buses: Record<number, GainNode> = {};
+
+  constructor(audioContext: OfflineContextLike) {
+    this.audioContext = audioContext;
+  }
+
+  getOrbit(orbitNumber: number): BufferRenderOrbit {
+    if (this.nodes[orbitNumber] == null) {
+      this.nodes[orbitNumber] = new BufferRenderOrbit(this.audioContext);
+    }
+    return this.nodes[orbitNumber];
+  }
+
+  getBus(busNumber: number): GainNode {
+    if (this.buses[busNumber] == null) {
+      this.buses[busNumber] = this.audioContext.createGain();
+    }
+    return this.buses[busNumber];
+  }
+
+  duck(): void {
+    void 0;
+  }
+}
+
+async function buildBufferRenderEntries(
+  pattern: unknown,
+  renderStartCycle: number,
+  toCycle: number,
+  cps: number,
+  isCancelled?: () => boolean,
+): Promise<BufferScheduleEntry[]> {
+  const events = queryEventsGlobal(pattern, renderStartCycle, toCycle, cps);
+  const entries: BufferScheduleEntry[] = [];
+  const spanSeconds = Math.max(0, (toCycle - renderStartCycle) / cps);
+  for (const event of events) {
+    if (isCancelled?.()) {
+      return [];
+    }
+    if (
+      !event ||
+      !Number.isFinite(event.at) ||
+      event.at < renderStartCycle - SCRUB_QUERY_TOLERANCE ||
+      event.at >= toCycle - SCRUB_QUERY_TOLERANCE
+    ) {
+      if (event && event.at < renderStartCycle - SCRUB_QUERY_TOLERANCE) {
+        // obsłużone poniżej przez gałąź sliced
+      } else {
+        continue;
+      }
+    }
+    if (event.at < renderStartCycle - SCRUB_QUERY_TOLERANCE) {
+      let slice: PreparedEventSlice | null;
+      try {
+        slice = await prepareEventSliceGlobal(event, {
+          cps,
+          atCycle: renderStartCycle,
+          drySends: false,
+        });
+      } catch (error) {
+        console.warn('Nie udało się przygotować aktywnego zdarzenia do bufora', error);
+        continue;
+      }
+      if (!slice || !(slice.holdCycles > 0)) {
+        continue;
+      }
+      const durationSeconds = Math.min(slice.holdCycles / cps, spanSeconds);
+      if (!(durationSeconds > 0)) {
+        continue;
+      }
+      entries.push({
+        timeSeconds: 0,
+        value: { ...slice.value },
+        durationSeconds,
+        cycle: event.at,
+      });
+    } else {
+      const value = readHapValue(event.handle);
+      if (!value) {
+        continue;
+      }
+      const durationSeconds = Math.min(
+        Math.max(event.durationCycles, 0.0001) / cps,
+        Math.max(0, (toCycle - event.at) / cps),
+      );
+      if (!(durationSeconds > 0)) {
+        continue;
+      }
+      entries.push({
+        timeSeconds: Math.max(0, (event.at - renderStartCycle) / cps),
+        value: { ...value },
+        durationSeconds,
+        cycle: event.at,
+      });
+    }
+    if (entries.length >= BUFFER_RENDER_MAX_EVENTS) {
+      console.warn('Ograniczono liczbę zdarzeń w buforze do ', BUFFER_RENDER_MAX_EVENTS);
+      break;
+    }
+  }
+  entries.sort((left, right) => left.timeSeconds - right.timeSeconds);
+  return entries;
+}
+
+async function renderTimelineBufferGlobal(
+  pattern: unknown,
+  options: BufferRenderOptions,
+): Promise<RenderedTimelineBuffer | null> {
+  if (
+    typeof OfflineAudioContext === 'undefined' ||
+    !options ||
+    !Number.isFinite(options.cps) ||
+    options.cps <= 0 ||
+    !Number.isFinite(options.fromCycle) ||
+    !Number.isFinite(options.toCycle) ||
+    options.toCycle <= options.fromCycle ||
+    options.isCancelled?.()
+  ) {
+    return null;
+  }
+  const resolved = resolveBufferRenderPlan(
+    { fromCycle: options.fromCycle, toCycle: options.toCycle },
+    Math.max(1, Math.ceil(options.toCycle)),
+    options.cps,
+  );
+  if (!resolved.ok) {
+    console.warn('Nieprawidłowy zakres bufora:', resolved.error);
+    return null;
+  }
+  const liveContext = getLiveAudioContext();
+  const sampleRate = liveContext?.sampleRate;
+  if (!(sampleRate > 0) || options.isCancelled?.()) {
+    return null;
+  }
+  await waitForEffectRender();
+  if (options.isCancelled?.()) {
+    return null;
+  }
+  let entries: BufferScheduleEntry[];
+  try {
+    entries = await buildBufferRenderEntries(
+      pattern,
+      resolved.renderStartCycle,
+      options.toCycle,
+      options.cps,
+      options.isCancelled,
+    );
+  } catch (error) {
+    console.warn('Nie udało się przygotować zdarzeń do bufora', error);
+    return null;
+  }
+  if (options.isCancelled?.()) {
+    return null;
+  }
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  activeEffectRender = gate;
+  const startedAt = Date.now();
+  try {
+    if (options.isCancelled?.()) {
+      return null;
+    }
+    const plan = resolved.plan;
+    const frames = Math.ceil(plan.offlineSeconds * sampleRate);
+    if (!(frames > 0)) {
+      return null;
+    }
+    const offline = new OfflineAudioContext(2, frames, sampleRate);
+    const offlineLike = offline as OfflineContextLike;
+    try {
+      Object.defineProperty(offline, 'close', {
+        configurable: true,
+        writable: true,
+        value: () => Promise.resolve(),
+      });
+    } catch {
+      void 0;
+    }
+    const savedController = getSuperdoughAudioController();
+    const originalCloseDescriptor = Object.getOwnPropertyDescriptor(liveContext, 'close');
+    let patchedClose = false;
+    let swapped = false;
+    let controller: BufferRenderController | null = null;
+    let rendered: AudioBuffer;
+    try {
+      Object.defineProperty(liveContext, 'close', {
+        configurable: true,
+        writable: true,
+        value: () => Promise.resolve(),
+      });
+      patchedClose = true;
+      setAudioContext(offline);
+      swapped = true;
+      setMaxPolyphony(Math.max(DEFAULT_MAX_POLYPHONY, entries.length * 4, 256));
+      controller = new BufferRenderController(offlineLike);
+      setSuperdoughAudioController(controller as unknown as AudioControllerLike);
+      for (const entry of entries) {
+        if (options.isCancelled?.()) {
+          return null;
+        }
+        await superdough(
+          entry.value,
+          entry.timeSeconds,
+          entry.durationSeconds,
+          options.cps,
+          entry.cycle,
+        );
+        for (const orbit of Object.values(controller.nodes)) {
+          if (orbit.reverbNode) {
+            const ready = await orbit.waitForReverb(options.isCancelled);
+            if (!ready) {
+              if (options.isCancelled?.()) {
+                return null;
+              }
+              throw new Error('Pogłos nie zdążył zostać wygenerowany przed renderem bufora.');
+            }
+          }
+        }
+      }
+      if (options.isCancelled?.()) {
+        return null;
+      }
+      rendered = await offline.startRendering();
+    } finally {
+      setMaxPolyphony(DEFAULT_MAX_POLYPHONY);
+      if (swapped) {
+        try {
+          setAudioContext(liveContext);
+        } catch (error) {
+          console.warn('Nie udało się przywrócić kontekstu audio po renderze bufora', error);
+        }
+      }
+      try {
+        setSuperdoughAudioController(savedController);
+      } catch (error) {
+        console.warn('Nie udało się przywrócić kontrolera audio po renderze bufora', error);
+      }
+      if (patchedClose) {
+        try {
+          if (originalCloseDescriptor) {
+            Object.defineProperty(liveContext, 'close', originalCloseDescriptor);
+          } else {
+            delete (liveContext as { close?: unknown }).close;
+          }
+        } catch (error) {
+          console.warn('Nie udało się przywrócić metody close kontekstu audio', error);
+        }
+      }
+      if (controller) {
+        for (const orbit of Object.values(controller.nodes)) {
+          orbit.disconnect();
+        }
+      }
+    }
+    if (options.isCancelled?.()) {
+      return null;
+    }
+    const renderedSampleRate = rendered.sampleRate || sampleRate;
+    const prerollFrames = Math.round(plan.prerollSeconds * renderedSampleRate);
+    const sourceFrames = Math.round(plan.sourceSeconds * renderedSampleRate);
+    if (!(sourceFrames > 0) || prerollFrames >= rendered.length) {
+      return null;
+    }
+    const availableFrames = Math.max(0, rendered.length - prerollFrames);
+    const sourceFramesClamped = Math.min(sourceFrames, availableFrames);
+    const tailFrames = Math.min(
+      Math.max(0, availableFrames - sourceFramesClamped),
+      Math.round(plan.tailSeconds * renderedSampleRate),
+    );
+    const renderedLeft = rendered.getChannelData(0);
+    const renderedRight =
+      rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : renderedLeft;
+    const loopLeft = new Float32Array(sourceFramesClamped);
+    const loopRight = new Float32Array(sourceFramesClamped);
+    loopLeft.set(renderedLeft.subarray(prerollFrames, prerollFrames + sourceFramesClamped));
+    loopRight.set(renderedRight.subarray(prerollFrames, prerollFrames + sourceFramesClamped));
+    if (tailFrames > 0) {
+      const tailLeft = new Float32Array(tailFrames);
+      const tailRight = new Float32Array(tailFrames);
+      const tailStart = prerollFrames + sourceFramesClamped;
+      tailLeft.set(renderedLeft.subarray(tailStart, tailStart + tailFrames));
+      tailRight.set(renderedRight.subarray(tailStart, tailStart + tailFrames));
+      const fadeOutFrames = Math.min(tailFrames, Math.round(0.05 * renderedSampleRate));
+      foldTailIntoLoop([loopLeft, loopRight], [tailLeft, tailRight], sourceFramesClamped, fadeOutFrames);
+    }
+    const normalized = normalizeBufferPeak([loopLeft, loopRight]);
+    const buffer = liveContext.createBuffer(2, sourceFramesClamped, renderedSampleRate);
+    buffer.copyToChannel(loopLeft, 0);
+    buffer.copyToChannel(loopRight, 1);
+    return {
+      buffer,
+      sampleRate: renderedSampleRate,
+      range: { fromCycle: options.fromCycle, toCycle: options.toCycle },
+      cps: options.cps,
+      sourceSeconds: sourceFramesClamped / renderedSampleRate,
+      peak: normalized.peak,
+      renderMs: Date.now() - startedAt,
+    };
+  } catch (error) {
+    console.warn('Nie udało się wyrenderować bufora timeline', error);
+    return null;
+  } finally {
+    release();
+    if (activeEffectRender === gate) {
+      activeEffectRender = null;
+    }
+  }
+}
+
+async function ensureBufferWorklet(context: AudioContext): Promise<void> {
+  if (bufferWorkletContext === context && bufferWorkletLoad) {
+    await bufferWorkletLoad;
+    return;
+  }
+  if (!context.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+    throw new Error('AudioWorklet nie jest dostępny w tym środowisku.');
+  }
+  const load = context.audioWorklet.addModule(bufferPlayerWorkletUrl).then(() => undefined);
+  bufferWorkletContext = context;
+  bufferWorkletLoad = load;
+  try {
+    await load;
+  } catch (error) {
+    if (bufferWorkletLoad === load) {
+      bufferWorkletContext = null;
+      bufferWorkletLoad = null;
+    }
+    throw error;
+  }
+}
+
+function advanceBufferAnchor(
+  anchor: BufferPlaybackAnchor,
+  lengthSeconds: number,
+  nowMs: number,
+): BufferPlaybackAnchor {
+  if (!anchor.playing || !(lengthSeconds > 0)) {
+    return { ...anchor, atMs: nowMs };
+  }
+  const elapsedSeconds = Math.max(0, (nowMs - anchor.atMs) / 1000);
+  const direction = anchor.reverse ? -1 : 1;
+  const raw = anchor.sourceSeconds + elapsedSeconds * anchor.rate * direction;
+  const sourceSeconds = ((raw % lengthSeconds) + lengthSeconds) % lengthSeconds;
+  return { ...anchor, sourceSeconds, atMs: nowMs };
+}
+
+function disposeBufferVoice(voice: BufferPlaybackVoice, fadeSeconds = 0.015): void {
+  try {
+    const now = voice.context.currentTime;
+    voice.gain.gain.cancelScheduledValues(now);
+    voice.gain.gain.setValueAtTime(voice.gain.gain.value, now);
+    voice.gain.gain.linearRampToValueAtTime(0, now + fadeSeconds);
+  } catch (error) {
+    console.warn('Nie udało się wyciszyć głosu bufora', error);
+  }
+  try {
+    voice.node.port.postMessage({ type: 'stop' });
+  } catch {
+    void 0;
+  }
+  setTimeout(
+    () => {
+      try {
+        voice.node.port.onmessage = null;
+      } catch {
+        void 0;
+      }
+      try {
+        voice.node.disconnect();
+      } catch {
+        void 0;
+      }
+      try {
+        voice.gain.disconnect();
+      } catch {
+        void 0;
+      }
+    },
+    Math.round(fadeSeconds * 1000) + 30,
+  );
+}
+
+async function startBufferPlaybackGlobal(
+  rendered: RenderedTimelineBuffer,
+  options: BufferPlaybackOptions,
+): Promise<BufferPlaybackAnchor> {
+  if (
+    !rendered ||
+    !rendered.buffer ||
+    !(rendered.buffer.length > 0) ||
+    !Number.isFinite(rendered.buffer.sampleRate)
+  ) {
+    throw new Error('Bufor odtwarzania jest pusty lub niepoprawny.');
+  }
+  const context = getLiveAudioContext();
+  if (!context) {
+    throw new Error('Brak kontekstu audio.');
+  }
+  if (context.state === 'suspended') {
+    void context.resume().catch((error) => {
+      console.warn('Nie udało się wznowić kontekstu audio dla bufora', error);
+    });
+  }
+  await ensureBufferWorklet(context);
+  if (bufferPlaybackVoice) {
+    const old = bufferPlaybackVoice;
+    bufferPlaybackVoice = null;
+    disposeBufferVoice(old);
+  }
+  const transform = normalizeBufferTransform(options.transform);
+  const generation = ++bufferPlaybackGeneration;
+  const node = new AudioWorkletNode(context, 'str-blocks-buffer-player', {
+    numberOfInputs: 0,
+    numberOfOutputs: 1,
+    outputChannelCount: [2],
+  });
+  const gain = context.createGain();
+  gain.gain.value = 1;
+  node.connect(gain);
+  gain.connect(context.destination);
+  const leftData = rendered.buffer.getChannelData(0);
+  const rightData =
+    rendered.buffer.numberOfChannels > 1 ? rendered.buffer.getChannelData(1) : leftData;
+  const left = new Float32Array(leftData.length);
+  const right = new Float32Array(rightData.length);
+  left.set(leftData);
+  right.set(rightData);
+  const lengthSeconds = rendered.sourceSeconds > 0
+    ? rendered.sourceSeconds
+    : rendered.buffer.duration;
+  const startSeconds = bufferCycleToSeconds(options.startCycle, rendered.range, rendered.cps);
+  const voice: BufferPlaybackVoice = {
+    node,
+    gain,
+    context,
+    buffer: rendered,
+    transform,
+    generation,
+    lengthSeconds,
+  };
+  bufferPlaybackVoice = voice;
+  const startSecondsWrapped =
+    lengthSeconds > 0 ? ((startSeconds % lengthSeconds) + lengthSeconds) % lengthSeconds : 0;
+  bufferPlaybackAnchor = {
+    sourceSeconds: startSecondsWrapped,
+    atMs: performance.now(),
+    rate: transform.rate,
+    reverse: transform.reverse,
+    playing: true,
+  };
+  node.port.onmessage = (event: MessageEvent) => {
+    const data = event.data as {
+      type?: string;
+      sourceSeconds?: number;
+      playing?: boolean;
+    } | null;
+    if (
+      !data ||
+      data.type !== 'position' ||
+      bufferPlaybackVoice !== voice ||
+      voice.generation !== generation
+    ) {
+      return;
+    }
+    if (typeof data.sourceSeconds === 'number' && Number.isFinite(data.sourceSeconds)) {
+      bufferPlaybackAnchor = {
+        sourceSeconds: data.sourceSeconds,
+        atMs: performance.now(),
+        rate: voice.transform.rate,
+        reverse: voice.transform.reverse,
+        playing: data.playing !== false,
+      };
+    }
+  };
+  node.port.postMessage(
+    {
+      type: 'load',
+      left,
+      right,
+      sampleRate: rendered.buffer.sampleRate,
+      transform,
+      startSeconds: startSecondsWrapped,
+    },
+    [left.buffer, right.buffer],
+  );
+  return bufferPlaybackAnchor;
+}
+
+function updateBufferPlaybackGlobal(transform: BufferTransform): void {
+  const voice = bufferPlaybackVoice;
+  if (!voice) {
+    return;
+  }
+  const next = normalizeBufferTransform(transform);
+  const now = performance.now();
+  if (bufferPlaybackAnchor) {
+    bufferPlaybackAnchor = advanceBufferAnchor(
+      bufferPlaybackAnchor,
+      voice.lengthSeconds,
+      now,
+    );
+  }
+  voice.transform = next;
+  if (bufferPlaybackAnchor) {
+    bufferPlaybackAnchor = {
+      ...bufferPlaybackAnchor,
+      atMs: now,
+      rate: next.rate,
+      reverse: next.reverse,
+    };
+  }
+  try {
+    voice.node.port.postMessage({ type: 'transform', transform: next });
+  } catch (error) {
+    console.warn('Nie udało się zaktualizować przekształcenia bufora', error);
+  }
+}
+
+function seekBufferPlaybackGlobal(cycle: number): void {
+  const voice = bufferPlaybackVoice;
+  if (!voice) {
+    return;
+  }
+  const seconds = bufferCycleToSeconds(cycle, voice.buffer.range, voice.buffer.cps);
+  const now = performance.now();
+  bufferPlaybackAnchor = {
+    sourceSeconds: seconds,
+    atMs: now,
+    rate: voice.transform.rate,
+    reverse: voice.transform.reverse,
+    playing: true,
+  };
+  try {
+    voice.node.port.postMessage({ type: 'seek', seconds });
+  } catch (error) {
+    console.warn('Nie udało się przewinąć bufora', error);
+  }
+}
+
+function stopBufferPlaybackGlobal(): void {
+  const voice = bufferPlaybackVoice;
+  bufferPlaybackVoice = null;
+  bufferPlaybackAnchor = null;
+  bufferPlaybackGeneration += 1;
+  if (voice) {
+    disposeBufferVoice(voice);
+  }
+}
+
+function getBufferPlaybackPositionGlobal(): BufferPlaybackAnchor | null {
+  return bufferPlaybackAnchor ? { ...bufferPlaybackAnchor } : null;
+}
+
 function createScrubVoice(): ScrubVoice | null {
   try {
     const context = getLiveAudioContext();
@@ -1993,6 +2758,19 @@ export const strudelRuntime: StrudelRuntime = {
   renderEffectTails: (pattern, options) => renderEffectTailsGlobal(pattern, options),
   resetOrbitEffects: (profiles) => resetOrbitEffectsGlobal(profiles),
   stopEffectTails: () => stopEffectTailsGlobal(),
+  renderTimelineBuffer: (pattern, options) => renderTimelineBufferGlobal(pattern, options),
+  startBufferPlayback: (buffer, options) => startBufferPlaybackGlobal(buffer, options),
+  updateBufferPlayback: (transform) => updateBufferPlaybackGlobal(transform),
+  seekBufferPlayback: (cycle) => seekBufferPlaybackGlobal(cycle),
+  stopBufferPlayback: () => stopBufferPlaybackGlobal(),
+  getBufferPlaybackPosition: () => getBufferPlaybackPositionGlobal(),
+  bufferSampleRate: () => {
+    try {
+      return Number(getLiveAudioContext()?.sampleRate ?? 0) || 0;
+    } catch {
+      return 0;
+    }
+  },
   beginScrubBus: () => beginScrubBusGlobal(),
   stopScrubSlice: () => stopScrubSliceGlobal(),
   endScrubBus: () => endScrubBusGlobal(),

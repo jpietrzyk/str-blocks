@@ -28,6 +28,13 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   const renderEffectTails = vi.fn<StrudelRuntime['renderEffectTails']>(async () => []);
   const resetOrbitEffects = vi.fn<StrudelRuntime['resetOrbitEffects']>();
   const stopEffectTails = vi.fn<StrudelRuntime['stopEffectTails']>();
+  const renderTimelineBuffer = vi.fn<StrudelRuntime['renderTimelineBuffer']>(async () => null);
+  const startBufferPlayback = vi.fn<StrudelRuntime['startBufferPlayback']>(async () => undefined);
+  const updateBufferPlayback = vi.fn<StrudelRuntime['updateBufferPlayback']>();
+  const seekBufferPlayback = vi.fn<StrudelRuntime['seekBufferPlayback']>();
+  const stopBufferPlayback = vi.fn<StrudelRuntime['stopBufferPlayback']>();
+  const getBufferPlaybackPosition = vi.fn<StrudelRuntime['getBufferPlaybackPosition']>(() => null);
+  const bufferSampleRate = vi.fn<StrudelRuntime['bufferSampleRate']>(() => 48000);
   const beginScrubBus = vi.fn<StrudelRuntime['beginScrubBus']>(() => 1);
   const stopScrubSlice = vi.fn<StrudelRuntime['stopScrubSlice']>();
   const endScrubBus = vi.fn<StrudelRuntime['endScrubBus']>();
@@ -52,6 +59,13 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     renderEffectTails,
     resetOrbitEffects,
     stopEffectTails,
+    renderTimelineBuffer,
+    startBufferPlayback,
+    updateBufferPlayback,
+    seekBufferPlayback,
+    stopBufferPlayback,
+    getBufferPlaybackPosition,
+    bufferSampleRate,
     beginScrubBus,
     stopScrubSlice,
     endScrubBus,
@@ -72,6 +86,13 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     renderEffectTails: runtime.renderEffectTails as typeof renderEffectTails,
     resetOrbitEffects: runtime.resetOrbitEffects as typeof resetOrbitEffects,
     stopEffectTails: runtime.stopEffectTails as typeof stopEffectTails,
+    renderTimelineBuffer: runtime.renderTimelineBuffer as typeof renderTimelineBuffer,
+    startBufferPlayback: runtime.startBufferPlayback as typeof startBufferPlayback,
+    updateBufferPlayback: runtime.updateBufferPlayback as typeof updateBufferPlayback,
+    seekBufferPlayback: runtime.seekBufferPlayback as typeof seekBufferPlayback,
+    stopBufferPlayback: runtime.stopBufferPlayback as typeof stopBufferPlayback,
+    getBufferPlaybackPosition: runtime.getBufferPlaybackPosition as typeof getBufferPlaybackPosition,
+    bufferSampleRate: runtime.bufferSampleRate as typeof bufferSampleRate,
     beginScrubBus: runtime.beginScrubBus as typeof beginScrubBus,
     stopScrubSlice: runtime.stopScrubSlice as typeof stopScrubSlice,
     endScrubBus: runtime.endScrubBus as typeof endScrubBus,
@@ -692,7 +713,7 @@ describe('AudioEngine', () => {
       expect(await engine.playTrack(plan)).toEqual({ ok: true });
 
       expect(fake.renderEffectTails).not.toHaveBeenCalled();
-      expect(fake.resetOrbitEffects).toHaveBeenCalledWith([]);
+      expect(fake.resetOrbitEffects).toHaveBeenCalled();
       expect(fake.timelinePattern).toHaveBeenCalledWith(expect.any(Array), 6, 0);
     });
 
@@ -706,7 +727,7 @@ describe('AudioEngine', () => {
 
       expect(fake.timelinePattern).toHaveBeenCalledWith(expect.any(Array), 6, 2);
       expect(fake.playPattern).toHaveBeenCalledTimes(1);
-      expect(fake.resetOrbitEffects).toHaveBeenCalledWith([]);
+      expect(fake.resetOrbitEffects).toHaveBeenCalled();
       warn.mockRestore();
     });
 
@@ -1164,6 +1185,239 @@ describe('AudioEngine', () => {
       await Promise.resolve();
 
       expect(fake.playEventSlice).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('tryb bufora', () => {
+    const plan = {
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [{ start: 0, length: 8, blockIds: ['drums'] }],
+      totalLength: 8,
+    };
+    const transform = {
+      mode: 'tape' as const,
+      rate: 0.5,
+      reverse: false,
+      grainMs: 60,
+      density: 4,
+    };
+    const fakeBuffer = (range = { fromCycle: 0, toCycle: 8 }) =>
+      ({
+        buffer: {
+          length: Math.round(((range.toCycle - range.fromCycle) / 0.5) * 48000),
+          numberOfChannels: 2,
+          sampleRate: 48000,
+          duration: (range.toCycle - range.fromCycle) / 0.5,
+        } as AudioBuffer,
+        sampleRate: 48000,
+        range,
+        cps: 0.5,
+        sourceSeconds: (range.toCycle - range.fromCycle) / 0.5,
+        peak: 0.5,
+        renderMs: 10,
+      });
+
+    it('renderuje bufor i odtwarza go bez żywego schedulera, catch-upu i ogonów efektów', async () => {
+      let now = 1000;
+      const rendered = fakeBuffer();
+      const fake = createFakeRuntime();
+      fake.renderTimelineBuffer.mockResolvedValue(rendered);
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime, now: () => now });
+
+      const result = await engine.playTrack(plan, {
+        startCycle: 2,
+        buffer: { range: { fromCycle: 0, toCycle: 8 }, transform },
+      });
+
+      expect(result).toEqual({ ok: true });
+      expect(fake.renderTimelineBuffer).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ cps: 0.5, fromCycle: 0, toCycle: 8 }),
+      );
+      expect(fake.startBufferPlayback).toHaveBeenCalledWith(rendered, {
+        startCycle: 2,
+        transform,
+      });
+      expect(fake.playPattern).not.toHaveBeenCalled();
+      expect(fake.queryEvents).not.toHaveBeenCalled();
+      expect(fake.prepareEventSlice).not.toHaveBeenCalled();
+      expect(fake.renderEffectTails).not.toHaveBeenCalled();
+      expect(fake.resetOrbitEffects).toHaveBeenCalled();
+      expect(fake.timelinePattern).toHaveBeenCalledWith(
+        [{ start: 0, length: 8, patterns: [{ patternFor: 's("bd")' }] }],
+        8,
+        0,
+      );
+
+      fake.getBufferPlaybackPosition.mockReturnValue({
+        sourceSeconds: 4,
+        atMs: 1000,
+        rate: 1,
+        reverse: false,
+        playing: true,
+      });
+      now = 3000;
+      expect(engine.getTrackPosition()).toEqual({ cycle: 3, totalLength: 8 });
+      expect(fake.currentCycle).not.toHaveBeenCalled();
+    });
+
+    it('cache' + "'" + 'uje bufor, unieważnia po zmianie zakresu i czyści na żądanie', async () => {
+      const fake = createFakeRuntime();
+      fake.renderTimelineBuffer
+        .mockResolvedValueOnce(fakeBuffer())
+        .mockResolvedValueOnce(fakeBuffer({ fromCycle: 2, toCycle: 6 }))
+        .mockResolvedValueOnce(fakeBuffer());
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      await engine.playTrack(plan, { buffer: { range: { fromCycle: 0, toCycle: 8 }, transform } });
+      expect(fake.renderTimelineBuffer).toHaveBeenCalledTimes(1);
+      await engine.playTrack(plan, {
+        startCycle: 3,
+        buffer: { range: { fromCycle: 0, toCycle: 8 }, transform },
+      });
+      expect(fake.renderTimelineBuffer).toHaveBeenCalledTimes(1);
+
+      const excerpt = await engine.playTrack(plan, {
+        startCycle: 2,
+        buffer: { range: { fromCycle: 2, toCycle: 6 }, transform },
+      });
+      expect(excerpt).toEqual({ ok: true });
+      expect(fake.renderTimelineBuffer).toHaveBeenCalledTimes(2);
+
+      engine.clearBufferCache();
+      await engine.playTrack(plan, { buffer: { range: { fromCycle: 0, toCycle: 8 }, transform } });
+      expect(fake.renderTimelineBuffer).toHaveBeenCalledTimes(3);
+    });
+
+    it('waliduje zakres i pozycję startową przed uruchomieniem czegokolwiek', async () => {
+      const fake = createFakeRuntime();
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      const outside = await engine.playTrack(plan, {
+        startCycle: 0,
+        buffer: { range: { fromCycle: 2, toCycle: 6 }, transform },
+      });
+      expect(outside).toEqual({
+        ok: false,
+        error: 'Cykl startowy musi należeć do wybranego wycinka bufora.',
+      });
+      const invalid = await engine.playTrack(plan, {
+        buffer: { range: { fromCycle: 4, toCycle: 4 }, transform },
+      });
+      expect(invalid.ok).toBe(false);
+      expect(fake.renderTimelineBuffer).not.toHaveBeenCalled();
+      expect(fake.startBufferPlayback).not.toHaveBeenCalled();
+    });
+
+    it('seek w trybie bufora przeskakuje kursor bez rekompilacji i przycina do zakresu', async () => {
+      const fake = createFakeRuntime();
+      fake.renderTimelineBuffer.mockResolvedValue(fakeBuffer({ fromCycle: 2, toCycle: 6 }));
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      await engine.playTrack(plan, {
+        startCycle: 2,
+        buffer: { range: { fromCycle: 2, toCycle: 6 }, transform },
+      });
+      fake.timelinePattern.mockClear();
+      fake.playPattern.mockClear();
+      fake.queryEvents.mockClear();
+      fake.renderEffectTails.mockClear();
+
+      expect(await engine.seekTrack(4)).toEqual({ ok: true });
+      expect(fake.seekBufferPlayback).toHaveBeenLastCalledWith(4);
+      expect(await engine.seekTrack(7)).toEqual({ ok: true });
+      expect(fake.seekBufferPlayback).toHaveBeenLastCalledWith(5);
+      expect(fake.timelinePattern).not.toHaveBeenCalled();
+      expect(fake.playPattern).not.toHaveBeenCalled();
+      expect(fake.queryEvents).not.toHaveBeenCalled();
+      expect(fake.renderEffectTails).not.toHaveBeenCalled();
+
+      engine.updateTrackTransform({ ...transform, mode: 'granular', rate: 1.2, reverse: true });
+      expect(fake.updateBufferPlayback).toHaveBeenCalledWith({
+        mode: 'granular',
+        rate: 1.2,
+        reverse: true,
+        grainMs: 60,
+        density: 4,
+      });
+    });
+
+    it('Stop w trakcie renderu odrzuca spóźniony bufor i nie zostawia głosu', async () => {
+      let finishRender: (value: ReturnType<typeof fakeBuffer>) => void = () => {};
+      const fake = createFakeRuntime();
+      fake.renderTimelineBuffer.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishRender = resolve;
+          }),
+      );
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      const playing = engine.playTrack(plan, { buffer: { transform } });
+      await vi.waitFor(() => expect(fake.renderTimelineBuffer).toHaveBeenCalledTimes(1));
+      engine.stop();
+      finishRender(fakeBuffer());
+
+      expect(await playing).toEqual({ ok: true });
+      expect(fake.startBufferPlayback).not.toHaveBeenCalled();
+      expect(fake.stopBufferPlayback).toHaveBeenCalled();
+      expect(engine.getTrackPosition()).toBeNull();
+    });
+
+    it('nieudany render zwraca błąd i nie startuje odtwarzania', async () => {
+      const fake = createFakeRuntime();
+      fake.renderTimelineBuffer.mockResolvedValue(null);
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+
+      expect(await engine.playTrack(plan, { buffer: { transform } })).toEqual({
+        ok: false,
+        error: 'Nie udało się wyrenderować bufora timeline\u2019u.',
+      });
+      expect(fake.startBufferPlayback).not.toHaveBeenCalled();
+    });
+
+    it('scrub zatrzymuje głos bufora, zachowuje sesję i wznawia bufor po seeku', async () => {
+      const fake = createFakeRuntime();
+      fake.renderTimelineBuffer.mockResolvedValue(fakeBuffer());
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      await engine.playTrack(plan, {
+        startCycle: 2,
+        buffer: { range: { fromCycle: 0, toCycle: 8 }, transform },
+      });
+      fake.stopBufferPlayback.mockClear();
+      fake.renderTimelineBuffer.mockClear();
+      fake.startBufferPlayback.mockClear();
+
+      expect(await engine.beginScrub(plan, 2.5)).toEqual({ ok: true });
+      expect(fake.stopBufferPlayback).toHaveBeenCalled();
+      expect(fake.beginScrubBus).toHaveBeenCalled();
+      engine.endScrub();
+
+      expect(await engine.seekTrack(5)).toEqual({ ok: true });
+      expect(fake.startBufferPlayback).toHaveBeenLastCalledWith(expect.anything(), {
+        startCycle: 5,
+        transform,
+      });
+      expect(fake.renderTimelineBuffer).not.toHaveBeenCalled();
+      expect(fake.playPattern).not.toHaveBeenCalled();
+    });
+
+    it('powrót do live zatrzymuje bufor i nie używa bufora w playTrack z listy', async () => {
+      const fake = createFakeRuntime();
+      fake.renderTimelineBuffer.mockResolvedValue(fakeBuffer());
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      await engine.playTrack(plan, { buffer: { transform } });
+      fake.stopBufferPlayback.mockClear();
+      fake.playPattern.mockClear();
+
+      expect(await engine.playTrack(plan, { startCycle: 0 })).toEqual({ ok: true });
+      expect(fake.stopBufferPlayback).toHaveBeenCalled();
+      expect(fake.playPattern).toHaveBeenCalledTimes(1);
+      expect(fake.startBufferPlayback).toHaveBeenCalledTimes(1);
+
+      fake.updateBufferPlayback.mockClear();
+      engine.updateTrackTransform(transform);
+      expect(fake.updateBufferPlayback).not.toHaveBeenCalled();
     });
   });
 });

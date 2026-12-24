@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AudioEngine } from './audio/engine';
+import type { BufferRenderRange, BufferTransform } from './domain/bufferPlayback';
 import {
   createBlockTemplate,
   resolveBlockCpm,
@@ -30,14 +31,27 @@ import { Landing } from './ui/Landing';
 import { PlayerBar } from './ui/PlayerBar';
 import { TrackEditor } from './ui/TrackEditor';
 import { TrackList } from './ui/TrackList';
-import { buildDraftBlock, draftFromBlock, draftSignature, type BlockDraft } from './ui/draft';
+import {
+  buildDraftBlock,
+  draftFromBlock,
+  draftSignature,
+  parseTempoInput,
+  type BlockDraft,
+} from './ui/draft';
 import { collectTags, filterBlocks, sortBlocks } from './ui/listFilters';
 import {
   buildTrackFromDraft,
   draftFromTrack,
+  draftTimelineLength,
   trackDraftSignature,
   type TrackDraft,
 } from './ui/trackDraft';
+import {
+  clampCycleToBuffer,
+  createDefaultBufferState,
+  resolveBufferUiRange,
+  type BufferPlaybackUiState,
+} from './ui/bufferUi';
 import type { PlayingState, PlaySource, ScrubUiState } from './ui/types';
 import { errorMessage, isAbortError } from './utils/errors';
 
@@ -131,6 +145,8 @@ export default function App() {
   const [scrub, setScrub] = useState<ScrubUiState | null>(null);
   const [playBusy, setPlayBusy] = useState(false);
   const [playError, setPlayError] = useState<string | null>(null);
+  const [bufferUi, setBufferUi] = useState<BufferPlaybackUiState>(() => createDefaultBufferState());
+  const [bufferRendering, setBufferRendering] = useState(false);
   const playRequestRef = useRef(0);
   const playSessionRef = useRef(0);
   const scrubRequestRef = useRef(0);
@@ -144,6 +160,19 @@ export default function App() {
   const getTrackPosition = useCallback(() => audioEngine.getTrackPosition(), []);
   const trackPlaybackSessionId =
     playing?.kind === 'track' && playing.track ? playing.track.sessionId : null;
+  const trackCpm = trackDraft ? (parseTempoInput(trackDraft.cpmText) ?? 0) : 0;
+  const trackTotalLength = trackDraft
+    ? Math.max(0, Math.floor(draftTimelineLength(trackDraft)))
+    : 0;
+  const bufferResolution = useMemo(
+    () => resolveBufferUiRange(bufferUi, trackTotalLength, trackCpm),
+    [bufferUi, trackTotalLength, trackCpm],
+  );
+  const bufferError =
+    bufferUi.enabled && !bufferResolution.ok ? bufferResolution.error : null;
+  const bufferRange: BufferRenderRange | null =
+    bufferUi.enabled && bufferResolution.ok ? bufferResolution.range : null;
+
   const editorTrackPlaying = useMemo(() => {
     if (
       playing?.kind !== 'track' ||
@@ -220,6 +249,9 @@ export default function App() {
     setPlaying(null);
     setPlayBusy(false);
     setPlayError(null);
+    setBufferRendering(false);
+    setBufferUi(createDefaultBufferState());
+    audioEngine.clearBufferCache();
     setWorkspace(nextWorkspace);
     setListing(null);
     setTrackListing(null);
@@ -268,6 +300,9 @@ export default function App() {
   const selectTrackInternal = useCallback((track: Track) => {
     const nextDraft = draftFromTrack(track);
     setTrackEditor(createTrackEditorState(nextDraft, trackDraftSignature(nextDraft)));
+    setBufferUi(createDefaultBufferState());
+    setBufferRendering(false);
+    audioEngine.clearBufferCache();
     setTrackSaveError(null);
   }, []);
 
@@ -537,6 +572,9 @@ export default function App() {
     const id = uniqueTrackId('nowy-track', existingIds);
     const track = createTrackTemplate(id, 'Nowy track');
     setTrackEditor(createTrackEditorState(draftFromTrack(track, null), null));
+    setBufferUi(createDefaultBufferState());
+    setBufferRendering(false);
+    audioEngine.clearBufferCache();
     setTrackSaveError(null);
   }
 
@@ -544,17 +582,70 @@ export default function App() {
     if (scrubSessionRef.current) {
       handleStop();
     }
+    const nextSignature = trackPlaybackSignature(buildTrackFromDraft(nextDraft));
+    const playbackChanged =
+      trackDraft !== null &&
+      nextSignature !== trackPlaybackSignature(buildTrackFromDraft(trackDraft));
     if (
       playing?.kind === 'track' &&
       playing.track !== undefined &&
       trackDraft !== null &&
       draftBelongsToPlayingTrack(playing, trackDraft, trackEditor.identity) &&
-      trackPlaybackSignature(buildTrackFromDraft(nextDraft)) !== playing.track.planSignature
+      nextSignature !== playing.track.planSignature
     ) {
       handleStop();
     }
+    if (playbackChanged) {
+      audioEngine.clearBufferCache();
+    }
     setTrackEditor((current) => ({ ...current, draft: nextDraft }));
     setTrackSaveError(null);
+  }
+
+  function handleBufferChange(next: BufferPlaybackUiState) {
+    const structural =
+      next.enabled !== bufferUi.enabled ||
+      next.scope !== bufferUi.scope ||
+      next.fromText !== bufferUi.fromText ||
+      next.toText !== bufferUi.toText;
+    const transformChanged =
+      next.transform.mode !== bufferUi.transform.mode ||
+      next.transform.rate !== bufferUi.transform.rate ||
+      next.transform.reverse !== bufferUi.transform.reverse ||
+      next.transform.grainMs !== bufferUi.transform.grainMs ||
+      next.transform.density !== bufferUi.transform.density;
+    setBufferUi(next);
+    if (structural || (transformChanged && bufferRendering)) {
+      audioEngine.clearBufferCache();
+      if (
+        bufferRendering ||
+        editorTrackPlaying ||
+        (playing?.kind === 'track' && playing.track?.buffer)
+      ) {
+        handleStop();
+      }
+      return;
+    }
+    if (
+      transformChanged &&
+      playing?.kind === 'track' &&
+      playing.track?.buffer !== undefined
+    ) {
+      audioEngine.updateTrackTransform(next.transform);
+      setPlaying((current) =>
+        current &&
+        current.kind === 'track' &&
+        current.track?.buffer !== undefined
+          ? {
+              ...current,
+              track: {
+                ...current.track,
+                buffer: { ...current.track.buffer, transform: next.transform },
+              },
+            }
+          : current,
+      );
+    }
   }
 
   async function handleSaveTrack() {
@@ -625,7 +716,10 @@ export default function App() {
       setPlaying(null);
       setPlayBusy(false);
       setPlayError(null);
+      setBufferRendering(false);
     }
+    audioEngine.clearBufferCache();
+    setBufferUi(createDefaultBufferState());
     try {
       const nextTrackListing = await workspace.listTracks();
       setTrackListing(nextTrackListing);
@@ -657,6 +751,9 @@ export default function App() {
       selectTrackInternal(nextTrack);
     } else {
       setTrackEditor(createTrackEditorState(null, null));
+      setBufferUi(createDefaultBufferState());
+      setBufferRendering(false);
+      audioEngine.clearBufferCache();
       setTrackSaveError(null);
     }
   }
@@ -665,6 +762,7 @@ export default function App() {
     clearScrubState();
     const requestId = ++playRequestRef.current;
     setPlayError(null);
+    setBufferRendering(false);
     setPlayBusy(true);
     const cpm = resolveBlockCpm(block);
     const result = await audioEngine.play(block.code, { cpm });
@@ -696,6 +794,7 @@ export default function App() {
     source: PlaySource,
     startCycle = 0,
     draftIdentity?: number,
+    useBuffer = false,
   ) {
     clearScrubState();
     const requestId = ++playRequestRef.current;
@@ -705,16 +804,40 @@ export default function App() {
       audioEngine.stop();
       setPlaying(null);
       setPlayBusy(false);
+      setBufferRendering(false);
       setPlayError(playback.errors.join(' '));
       return;
     }
+    let bufferConfig: { range: BufferRenderRange; transform: BufferTransform } | undefined;
+    let effectiveStartCycle = startCycle;
+    if (useBuffer && bufferUi.enabled) {
+      const resolution = resolveBufferUiRange(bufferUi, playback.plan.totalLength, playback.plan.cpm);
+      if (!resolution.ok) {
+        audioEngine.stop();
+        setPlaying(null);
+        setPlayBusy(false);
+        setBufferRendering(false);
+        setPlayError(resolution.error);
+        return;
+      }
+      bufferConfig = {
+        range: resolution.range,
+        transform: bufferUi.transform,
+      };
+      effectiveStartCycle = clampCycleToBuffer(startCycle, resolution.range);
+    }
     const planSignature = trackPlaybackSignature(track);
     setPlayBusy(true);
-    const result = await audioEngine.playTrack(playback.plan, { startCycle });
+    setBufferRendering(bufferConfig !== undefined);
+    const result = await audioEngine.playTrack(playback.plan, {
+      startCycle: effectiveStartCycle,
+      ...(bufferConfig ? { buffer: bufferConfig } : {}),
+    });
     if (requestId !== playRequestRef.current) {
       return;
     }
     setPlayBusy(false);
+    setBufferRendering(false);
     if (result.ok) {
       setPlaying({
         kind: 'track',
@@ -724,9 +847,10 @@ export default function App() {
         track: {
           totalLength: playback.plan.totalLength,
           planSignature,
-          startCycle,
+          startCycle: effectiveStartCycle,
           sessionId: ++playSessionRef.current,
           ...(draftIdentity !== undefined ? { draftIdentity } : {}),
+          ...(bufferConfig ? { buffer: bufferConfig } : {}),
         },
       });
     } else {
@@ -744,7 +868,13 @@ export default function App() {
     if (!trackDraft) {
       return;
     }
-    void playTrack(buildTrackFromDraft(trackDraft), 'track-editor', startCycle, trackEditor.identity);
+    void playTrack(
+      buildTrackFromDraft(trackDraft),
+      'track-editor',
+      startCycle,
+      trackEditor.identity,
+      true,
+    );
   }
 
   async function handleSeekTrack(cycle: number) {
@@ -754,7 +884,11 @@ export default function App() {
     const requestId = ++playRequestRef.current;
     setPlayError(null);
     setPlayBusy(true);
-    const result = await audioEngine.seekTrack(cycle);
+    const currentTrack = playing?.kind === 'track' ? playing.track : undefined;
+    const targetCycle = currentTrack?.buffer
+      ? clampCycleToBuffer(cycle, currentTrack.buffer.range)
+      : cycle;
+    const result = await audioEngine.seekTrack(targetCycle);
     if (requestId !== playRequestRef.current) {
       return;
     }
@@ -762,7 +896,7 @@ export default function App() {
     if (result.ok) {
       setPlaying((current) =>
         current && current.kind === 'track' && current.track
-          ? { ...current, track: { ...current.track, startCycle: cycle } }
+          ? { ...current, track: { ...current.track, startCycle: targetCycle } }
           : current,
       );
     } else {
@@ -792,6 +926,7 @@ export default function App() {
       ? snapScrubCycle(position?.cycle ?? playing?.track?.startCycle ?? 0, safeTotal)
       : null;
     playRequestRef.current += 1;
+    setBufferRendering(false);
     if (!wasPlaying) {
       audioEngine.stop();
       setPlaying(null);
@@ -906,7 +1041,11 @@ export default function App() {
     const requestId = ++playRequestRef.current;
     setPlayError(null);
     setPlayBusy(true);
-    const result = await audioEngine.seekTrack(cycle);
+    const currentTrack = playing?.kind === 'track' ? playing.track : undefined;
+    const targetCycle = currentTrack?.buffer
+      ? clampCycleToBuffer(cycle, currentTrack.buffer.range)
+      : cycle;
+    const result = await audioEngine.seekTrack(targetCycle);
     if (requestId !== playRequestRef.current) {
       return;
     }
@@ -914,7 +1053,7 @@ export default function App() {
     if (result.ok) {
       setPlaying((current) =>
         current && current.kind === 'track' && current.track
-          ? { ...current, track: { ...current.track, startCycle: cycle } }
+          ? { ...current, track: { ...current.track, startCycle: targetCycle } }
           : current,
       );
     } else {
@@ -1071,6 +1210,10 @@ export default function App() {
               playbackSessionId={editorTrackPlaying ? trackPlaybackSessionId : null}
               getTrackPosition={getTrackPosition}
               error={trackSaveError}
+              bufferState={bufferUi}
+              bufferRange={bufferRange}
+              bufferError={bufferError}
+              onBufferChange={handleBufferChange}
               onChange={handleTrackDraftChange}
               onSave={() => void handleSaveTrack()}
               onDelete={() => void handleDeleteTrack()}
@@ -1099,6 +1242,7 @@ export default function App() {
         playing={playing}
         scrub={scrub}
         busy={playBusy}
+        busyLabel={bufferRendering ? 'Renderuję bufor...' : null}
         error={playError}
         getTrackPosition={getTrackPosition}
         onStop={handleStop}

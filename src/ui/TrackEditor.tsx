@@ -1,9 +1,12 @@
 import { useMemo, useState } from 'react';
 import type { Block } from '../domain/block';
+import type { BufferRenderRange } from '../domain/bufferPlayback';
 import { clampStartCycle, type PlaybackPosition } from '../domain/playback';
 import { snapScrubCycle } from '../domain/scrub';
 import { validateTrackForSave } from '../domain/track';
+import { BufferPanel } from './BufferPanel';
 import { Timeline } from './Timeline';
+import { clampCycleToBuffer, type BufferPlaybackUiState } from './bufferUi';
 import type { TrackDraft, TrackSectionDraft } from './trackDraft';
 import {
   addSectionDraft,
@@ -93,6 +96,10 @@ interface TrackEditorProps {
   playbackSessionId: number | null;
   getTrackPosition: () => PlaybackPosition | null;
   error: string | null;
+  bufferState: BufferPlaybackUiState;
+  bufferRange: BufferRenderRange | null;
+  bufferError: string | null;
+  onBufferChange: (next: BufferPlaybackUiState) => void;
   onChange: (draft: TrackDraft) => void;
   onSave: () => void;
   onDelete: () => void;
@@ -118,6 +125,10 @@ export function TrackEditor({
   playbackSessionId,
   getTrackPosition,
   error,
+  bufferState,
+  bufferRange,
+  bufferError,
+  onBufferChange,
   onChange,
   onSave,
   onDelete,
@@ -146,13 +157,23 @@ export function TrackEditor({
   const cycleTotal = Number.isFinite(totalLength) && totalLength > 0 ? Math.floor(totalLength) : 0;
   const maxStartCycle = Math.max(cycleTotal - 1, 0);
   const currentStart = normalizeStartTarget(startTarget, identity, cycleTotal);
-  const startText = currentStart.text;
-  const startCycle = currentStart.cycle;
+  const bufferedStartCycle = bufferRange
+    ? clampCycleToBuffer(currentStart.cycle, bufferRange)
+    : currentStart.cycle;
+  const startText =
+    bufferedStartCycle !== currentStart.cycle
+      ? String(bufferedStartCycle)
+      : currentStart.text;
+  const startCycle = bufferedStartCycle;
   const startError = currentStart.error;
   const validationErrors = useMemo(
     () => validateTrackForSave(buildTrackFromDraft(draft)),
     [draft],
   );
+  const minStartCycle = bufferRange?.fromCycle ?? 0;
+  const maxBufferedStartCycle = bufferRange
+    ? Math.max(bufferRange.fromCycle, bufferRange.toCycle - 1)
+    : maxStartCycle;
 
   function updateStartTarget(patch: Partial<Pick<StartTargetState, 'text' | 'cycle' | 'error'>>) {
     setStartTarget({
@@ -163,17 +184,40 @@ export function TrackEditor({
     });
   }
 
+  function startRangeError(): string {
+    if (cycleTotal <= 0) {
+      return startCycleError(cycleTotal);
+    }
+    if (bufferRange) {
+      return `Cykl startu musi należeć do zakresu bufora ${bufferRange.fromCycle}–${
+        bufferRange.toCycle - 1
+      }.`;
+    }
+    return startCycleError(cycleTotal);
+  }
+
+  function sanitizeStartCycle(cycle: number): number {
+    const base = clampStartCycle(cycle, cycleTotal);
+    return bufferRange ? clampCycleToBuffer(base, bufferRange) : base;
+  }
+
   function handleStartTextChange(text: string) {
     const parsed = parseStartCycleText(text);
-    if (cycleTotal <= 0 || parsed === undefined || parsed > maxStartCycle) {
-      updateStartTarget({ text, error: startCycleError(cycleTotal) });
+    if (
+      cycleTotal <= 0 ||
+      parsed === undefined ||
+      parsed > maxStartCycle ||
+      parsed < minStartCycle ||
+      parsed > maxBufferedStartCycle
+    ) {
+      updateStartTarget({ text, error: startRangeError() });
       return;
     }
     updateStartTarget({ text, cycle: parsed, error: null });
   }
 
   function commitStartCycle(cycle: number, seek: boolean) {
-    const clamped = clampStartCycle(cycle, cycleTotal);
+    const clamped = sanitizeStartCycle(cycle);
     updateStartTarget({ text: String(clamped), cycle: clamped, error: null });
     if (seek && playing) {
       onSeek(clamped);
@@ -182,15 +226,21 @@ export function TrackEditor({
 
   function handleCommitSeek() {
     const parsed = parseStartCycleText(startText);
-    if (cycleTotal <= 0 || parsed === undefined || parsed > maxStartCycle) {
-      updateStartTarget({ error: startCycleError(cycleTotal) });
+    if (
+      cycleTotal <= 0 ||
+      parsed === undefined ||
+      parsed > maxStartCycle ||
+      parsed < minStartCycle ||
+      parsed > maxBufferedStartCycle
+    ) {
+      updateStartTarget({ error: startRangeError() });
       return;
     }
     commitStartCycle(parsed, true);
   }
 
   function handlePlayClick() {
-    if (startError) {
+    if (startError || bufferError) {
       return;
     }
     onPlay(startCycle);
@@ -278,7 +328,11 @@ export function TrackEditor({
               Przejdź
             </button>
           )}
-          <button type="button" onClick={handlePlayClick} disabled={busy || startError !== null}>
+          <button
+            type="button"
+            onClick={handlePlayClick}
+            disabled={busy || startError !== null || bufferError !== null}
+          >
             ▶ Zagraj
           </button>
           {playing && (
@@ -377,6 +431,14 @@ export function TrackEditor({
           onScrubEnd(cycle);
         }}
         onScrubCancel={onScrubCancel}
+        bufferRange={bufferRange}
+      />
+
+      <BufferPanel
+        state={bufferState}
+        totalLength={cycleTotal}
+        error={bufferError}
+        onChange={onBufferChange}
       />
 
       {validationErrors.length > 0 && (
