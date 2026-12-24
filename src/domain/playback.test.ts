@@ -34,20 +34,25 @@ describe('timelinePosition', () => {
 });
 
 describe('isValidStartCycle i clampStartCycle', () => {
-  it('dopuszcza tylko całkowite cykle z zakresu timeline', () => {
+  it('dopuszcza ułamkowe cykle z zakresu timeline', () => {
     expect(isValidStartCycle(0, 4)).toBe(true);
     expect(isValidStartCycle(3, 4)).toBe(true);
+    expect(isValidStartCycle(1.5, 4)).toBe(true);
+    expect(isValidStartCycle(3.75, 3.75)).toBe(false);
     expect(isValidStartCycle(4, 4)).toBe(false);
     expect(isValidStartCycle(-1, 4)).toBe(false);
-    expect(isValidStartCycle(1.5, 4)).toBe(false);
+    expect(isValidStartCycle(Number.NaN, 4)).toBe(false);
     expect(isValidStartCycle(0, 0)).toBe(false);
+    expect(isValidStartCycle(2, 4.5)).toBe(true);
   });
 
   it('ogranicza start do poprawnego zakresu', () => {
     expect(clampStartCycle(2, 4)).toBe(2);
-    expect(clampStartCycle(4, 4)).toBe(3);
+    expect(clampStartCycle(4, 4)).toBe(3.999999);
     expect(clampStartCycle(-2, 4)).toBe(0);
-    expect(clampStartCycle(2.8, 4)).toBe(2);
+    expect(clampStartCycle(2.8, 4)).toBe(2.8);
+    expect(clampStartCycle(5.25, 5.5)).toBe(5.25);
+    expect(clampStartCycle(5.75, 5.5)).toBe(5.499999);
     expect(clampStartCycle(2, 0)).toBe(0);
   });
 });

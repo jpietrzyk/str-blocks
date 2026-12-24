@@ -3,6 +3,22 @@ import { cpmToCps } from '../domain/tempo';
 import { AudioEngine, type StrudelRuntime } from './engine';
 import type { PatternEvent, PreparedEventSlice } from './types';
 
+function rc(
+  start: number,
+  length: number,
+  blocks: Array<[string, unknown]>,
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    start,
+    length,
+    offset: 0,
+    overrides: {},
+    blocks: blocks.map(([id, pattern]) => ({ id, pattern, offset: 0, overrides: {} })),
+    ...extra,
+  };
+}
+
 function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   let capturedOptions: Parameters<StrudelRuntime['initStrudel']>[0];
   const evaluate = vi.fn<StrudelRuntime['evaluate']>(async () => undefined);
@@ -19,6 +35,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     }),
   );
   const playPattern = vi.fn<StrudelRuntime['playPattern']>(async () => undefined);
+  const setTrackMix = vi.fn<StrudelRuntime['setTrackMix']>();
   const currentCycle = vi.fn<StrudelRuntime['currentCycle']>(() => null);
   const hush = vi.fn<StrudelRuntime['hush']>();
   const queryScrubEvents = vi.fn<StrudelRuntime['queryScrubEvents']>(() => []);
@@ -29,6 +46,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
   const resetOrbitEffects = vi.fn<StrudelRuntime['resetOrbitEffects']>();
   const stopEffectTails = vi.fn<StrudelRuntime['stopEffectTails']>();
   const renderTimelineBuffer = vi.fn<StrudelRuntime['renderTimelineBuffer']>(async () => null);
+  const renderTimelineExport = vi.fn<StrudelRuntime['renderTimelineExport']>(async () => null);
   const startBufferPlayback = vi.fn<StrudelRuntime['startBufferPlayback']>(async () => undefined);
   const updateBufferPlayback = vi.fn<StrudelRuntime['updateBufferPlayback']>();
   const seekBufferPlayback = vi.fn<StrudelRuntime['seekBufferPlayback']>();
@@ -50,6 +68,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     evaluatePattern,
     timelinePattern,
     playPattern,
+    setTrackMix,
     currentCycle,
     hush,
     queryScrubEvents,
@@ -60,6 +79,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     resetOrbitEffects,
     stopEffectTails,
     renderTimelineBuffer,
+    renderTimelineExport,
     startBufferPlayback,
     updateBufferPlayback,
     seekBufferPlayback,
@@ -77,6 +97,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     evaluatePattern: runtime.evaluatePattern as typeof evaluatePattern,
     timelinePattern: runtime.timelinePattern as typeof timelinePattern,
     playPattern: runtime.playPattern as typeof playPattern,
+    setTrackMix: runtime.setTrackMix as typeof setTrackMix,
     currentCycle: runtime.currentCycle as typeof currentCycle,
     hush: runtime.hush as typeof hush,
     queryScrubEvents: runtime.queryScrubEvents as typeof queryScrubEvents,
@@ -87,6 +108,7 @@ function createFakeRuntime(overrides: Partial<StrudelRuntime> = {}) {
     resetOrbitEffects: runtime.resetOrbitEffects as typeof resetOrbitEffects,
     stopEffectTails: runtime.stopEffectTails as typeof stopEffectTails,
     renderTimelineBuffer: runtime.renderTimelineBuffer as typeof renderTimelineBuffer,
+    renderTimelineExport: runtime.renderTimelineExport as typeof renderTimelineExport,
     startBufferPlayback: runtime.startBufferPlayback as typeof startBufferPlayback,
     updateBufferPlayback: runtime.updateBufferPlayback as typeof updateBufferPlayback,
     seekBufferPlayback: runtime.seekBufferPlayback as typeof seekBufferPlayback,
@@ -256,8 +278,8 @@ describe('AudioEngine', () => {
     expect(fake.evaluatePattern).toHaveBeenNthCalledWith(1, 's("bd")');
     expect(fake.evaluatePattern).toHaveBeenNthCalledWith(2, 'note("c2")');
     const runtimeClips = [
-      { start: 0, length: 4, patterns: [{ patternFor: 's("bd")' }, { patternFor: 'note("c2")' }] },
-      { start: 3, length: 3, patterns: [{ patternFor: 'note("c2")' }] },
+      rc(0, 4, [['drums', { patternFor: 's("bd")' }], ['bass', { patternFor: 'note("c2")' }]]),
+      rc(3, 3, [['bass', { patternFor: 'note("c2")' }]]),
     ];
     expect(fake.timelinePattern).toHaveBeenCalledWith(runtimeClips, 6, 0);
     expect(fake.playPattern).toHaveBeenCalledWith({
@@ -285,9 +307,9 @@ describe('AudioEngine', () => {
     expect(fake.evaluatePattern).toHaveBeenCalledTimes(1);
     expect(fake.timelinePattern).toHaveBeenCalledWith(
       [
-        { start: 0, length: 4, patterns: [{ patternFor: 's("bd")' }] },
-        { start: 4, length: 2, patterns: [] },
-        { start: 6, length: 2, patterns: [{ patternFor: 's("bd")' }] },
+        rc(0, 4, [['drums', { patternFor: 's("bd")' }]]),
+        rc(4, 2, []),
+        rc(6, 2, [['drums', { patternFor: 's("bd")' }]]),
       ],
       8,
       0,
@@ -375,7 +397,7 @@ describe('AudioEngine', () => {
     expect(fake.timelinePattern.mock.calls.at(-1)?.[2]).toBe(4);
     expect(fake.playPattern).toHaveBeenCalledWith({
       timeline: {
-        clips: [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        clips: [rc(0, 6, [['drums', { patternFor: 's("bd")' }]])],
         totalLength: 6,
         startCycle: 4,
       },
@@ -416,13 +438,13 @@ describe('AudioEngine', () => {
     expect(fake.evaluate).not.toHaveBeenCalled();
     expect(fake.evaluatePattern).not.toHaveBeenCalled();
     expect(fake.timelinePattern).toHaveBeenCalledWith(
-      [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+      [rc(0, 6, [['drums', { patternFor: 's("bd")' }]])],
       6,
       3,
     );
     expect(fake.playPattern).toHaveBeenCalledWith({
       timeline: {
-        clips: [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        clips: [rc(0, 6, [['drums', { patternFor: 's("bd")' }]])],
         totalLength: 6,
         startCycle: 3,
       },
@@ -453,13 +475,14 @@ describe('AudioEngine', () => {
     const timelineCalls = fake.timelinePattern.mock.calls.length;
     const expected = {
       ok: false,
-      error: 'Cykl startowy musi być liczbą całkowitą z zakresu 0..5.',
+      error: 'Cykl startowy musi być liczbą z zakresu 0..5.999999.',
     };
 
     expect(await engine.seekTrack(6)).toEqual(expected);
     expect(await engine.seekTrack(-1)).toEqual(expected);
-    expect(await engine.seekTrack(1.5)).toEqual(expected);
     expect(fake.timelinePattern).toHaveBeenCalledTimes(timelineCalls);
+    expect(await engine.seekTrack(1.5)).toEqual({ ok: true });
+    expect(fake.timelinePattern.mock.calls.length).toBeGreaterThan(timelineCalls);
   });
 
   it('nieudany seek zatrzymuje sesję i zwraca błąd', async () => {
@@ -502,7 +525,7 @@ describe('AudioEngine', () => {
     expect(fake.timelinePattern).toHaveBeenLastCalledWith(expect.any(Array), 6, 4);
     expect(fake.playPattern).toHaveBeenCalledWith({
       timeline: {
-        clips: [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        clips: [rc(0, 6, [['drums', { patternFor: 's("bd")' }]])],
         totalLength: 6,
         startCycle: 4,
       },
@@ -580,7 +603,7 @@ describe('AudioEngine', () => {
       });
       const catchUp = [slice(longEvent, 2)];
       expect(fake.timelinePattern).toHaveBeenCalledWith(
-        [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        [rc(0, 6, [['drums', { patternFor: 's("bd")' }]])],
         6,
         2,
         catchUp,
@@ -614,7 +637,7 @@ describe('AudioEngine', () => {
       expect(fake.evaluatePattern).not.toHaveBeenCalled();
       const catchUp = [slice(longEvent, 2)];
       expect(fake.timelinePattern).toHaveBeenCalledWith(
-        [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        [rc(0, 6, [['drums', { patternFor: 's("bd")' }]])],
         6,
         2,
         catchUp,
@@ -694,7 +717,7 @@ describe('AudioEngine', () => {
         isCancelled: expect.any(Function),
       });
       const runtimeClips = [
-        { start: 0, length: 6, patterns: [{ patternFor: 'note("c3").room(0.8)' }] },
+        rc(0, 6, [['pad', { patternFor: 'note("c3").room(0.8)' }]]),
       ];
       expect(fake.timelinePattern).toHaveBeenCalledWith(runtimeClips, 6, 2, [], [tail]);
       expect(fake.resetOrbitEffects).toHaveBeenCalledWith([profile]);
@@ -860,7 +883,7 @@ describe('AudioEngine', () => {
       expect(fake.evaluatePattern).toHaveBeenCalledTimes(1);
       expect(fake.evaluate).not.toHaveBeenCalled();
       expect(fake.timelinePattern).toHaveBeenCalledWith(
-        [{ start: 0, length: 6, patterns: [{ patternFor: 's("bd")' }] }],
+        [rc(0, 6, [['drums', { patternFor: 's("bd")' }]])],
         6,
         0,
       );
@@ -1245,7 +1268,7 @@ describe('AudioEngine', () => {
       expect(fake.renderEffectTails).not.toHaveBeenCalled();
       expect(fake.resetOrbitEffects).toHaveBeenCalled();
       expect(fake.timelinePattern).toHaveBeenCalledWith(
-        [{ start: 0, length: 8, patterns: [{ patternFor: 's("bd")' }] }],
+        [rc(0, 8, [['drums', { patternFor: 's("bd")' }]])],
         8,
         0,
       );
@@ -1326,7 +1349,7 @@ describe('AudioEngine', () => {
       expect(await engine.seekTrack(4)).toEqual({ ok: true });
       expect(fake.seekBufferPlayback).toHaveBeenLastCalledWith(4);
       expect(await engine.seekTrack(7)).toEqual({ ok: true });
-      expect(fake.seekBufferPlayback).toHaveBeenLastCalledWith(5);
+      expect(fake.seekBufferPlayback).toHaveBeenLastCalledWith(5.999999);
       expect(fake.timelinePattern).not.toHaveBeenCalled();
       expect(fake.playPattern).not.toHaveBeenCalled();
       expect(fake.queryEvents).not.toHaveBeenCalled();
@@ -1420,4 +1443,183 @@ describe('AudioEngine', () => {
       expect(fake.updateBufferPlayback).not.toHaveBeenCalled();
     });
   });
+  describe('mikser i eksport', () => {
+    const basePlan = {
+      cpm: 30,
+      blocks: [{ id: 'drums', name: 'Drums', code: 's("bd")' }],
+      clips: [{ start: 0, length: 4, blockIds: ['drums'] }],
+      totalLength: 4,
+    };
+    const mixedPlan = {
+      ...basePlan,
+      mixer: {
+        master: { gain: 0.9, extra: {} },
+        channels: {
+          drums: {
+            gain: 0.5,
+            pan: -0.25,
+            mute: false,
+            solo: false,
+            room: 0.2,
+            extra: {},
+          },
+        },
+        extra: {},
+      },
+    };
+
+    it('updateTrackMix aktualizuje live bez restartu i bez rekompilacji bloków', async () => {
+      const fake = createFakeRuntime();
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      await engine.playTrack(basePlan);
+      fake.timelinePattern.mockClear();
+      fake.evaluatePattern.mockClear();
+      fake.playPattern.mockClear();
+      fake.hush.mockClear();
+
+      const result = engine.updateTrackMix(mixedPlan);
+
+      expect(result).toEqual({ bufferInvalidated: false });
+      expect(fake.timelinePattern).not.toHaveBeenCalled();
+      expect(fake.evaluatePattern).not.toHaveBeenCalled();
+      expect(fake.playPattern).not.toHaveBeenCalled();
+      expect(fake.hush).not.toHaveBeenCalled();
+      expect(fake.setTrackMix).toHaveBeenLastCalledWith({
+        masterGain: 0.9,
+        occurrences: {
+          '0:drums': {
+            gain: 0.5,
+            pan: -0.25,
+            mute: false,
+            solo: false,
+            room: 0.2,
+            delay: undefined,
+            audible: true,
+          },
+        },
+      });
+    });
+
+    it('zmiana miksu unieważnia gotowy bufor i wymaga ponownego renderu', async () => {
+      const fake = createFakeRuntime();
+      fake.renderTimelineBuffer.mockResolvedValue({
+        buffer: { length: 384000, numberOfChannels: 2, sampleRate: 48000, duration: 8 } as AudioBuffer,
+        sampleRate: 48000,
+        range: { fromCycle: 0, toCycle: 4 },
+        cps: 0.5,
+        sourceSeconds: 8,
+        peak: 0.5,
+        renderMs: 10,
+      });
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      await engine.playTrack(basePlan, {
+        buffer: {
+          range: { fromCycle: 0, toCycle: 4 },
+          transform: { mode: 'tape', rate: 1, reverse: false, grainMs: 60, density: 4 },
+        },
+      });
+      expect(fake.renderTimelineBuffer).toHaveBeenCalledTimes(1);
+      fake.stopBufferPlayback.mockClear();
+
+      expect(engine.updateTrackMix(mixedPlan)).toEqual({ bufferInvalidated: true });
+      expect(fake.stopBufferPlayback).toHaveBeenCalled();
+      expect(fake.timelinePattern).toHaveBeenCalledTimes(1);
+      expect(fake.evaluatePattern).toHaveBeenCalledTimes(1);
+
+      expect(
+        await engine.playTrack(mixedPlan, {
+          buffer: {
+            range: { fromCycle: 0, toCycle: 4 },
+            transform: { mode: 'tape', rate: 1, reverse: false, grainMs: 60, density: 4 },
+          },
+        }),
+      ).toEqual({ ok: true });
+      expect(fake.renderTimelineBuffer).toHaveBeenCalledTimes(2);
+      expect(fake.renderTimelineBuffer).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({ masterGain: 0.9 }),
+      );
+    });
+
+    it('eksportuje pełny miks, normalizuje opcjonalnie i zatrzymuje odtwarzanie', async () => {
+      const fake = createFakeRuntime();
+      const left = Float32Array.from([0.5, -0.25, 0, 0]);
+      const right = Float32Array.from([0.25, 0, 0, 0]);
+      const exportBuffer = {
+        length: 4,
+        numberOfChannels: 2,
+        sampleRate: 48000,
+        duration: 4 / 48000,
+        getChannelData: (channel: number) => (channel === 0 ? left : right),
+      } as AudioBuffer;
+      fake.renderTimelineExport.mockResolvedValue({
+        buffer: exportBuffer,
+        sampleRate: 48000,
+        range: { fromCycle: 0, toCycle: 4 },
+        cps: 0.5,
+        sourceSeconds: 8,
+        tailSeconds: 0,
+        peak: 0.5,
+        normalizedGain: 1,
+        renderMs: 10,
+      });
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      await engine.playTrack(basePlan);
+      fake.hush.mockClear();
+      fake.playPattern.mockClear();
+
+      const result = await engine.exportTrackAudio(mixedPlan, {
+        includeTail: true,
+        normalize: true,
+      });
+
+      expect(fake.hush).toHaveBeenCalled();
+      expect(fake.playPattern).not.toHaveBeenCalled();
+      expect(fake.renderTimelineExport).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          cps: 0.5,
+          fromCycle: 0,
+          toCycle: 4,
+          includeTail: true,
+          masterGain: 0.9,
+        }),
+      );
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.rendered.normalizedGain).toBeCloseTo(10 ** (-1 / 20) / 0.5);
+        expect(result.rendered.peak).toBe(0.5);
+        expect(Math.max(...left.map(Math.abs))).toBeCloseTo(10 ** (-1 / 20));
+        expect(Math.max(...right.map(Math.abs))).toBeCloseTo(10 ** (-1 / 20) * 0.5);
+      }
+    });
+
+    it('waliduje zakres eksportu i zwraca błąd po anulowaniu', async () => {
+      const fake = createFakeRuntime();
+      const engine = new AudioEngine({ loadStrudel: async () => fake.runtime });
+      expect(await engine.exportTrackAudio({ ...basePlan, clips: [] }, { includeTail: false })).toEqual({
+        ok: false,
+        error: 'Track nie zawiera żadnych bloków.',
+      });
+      expect(
+        await engine.exportTrackAudio(basePlan, {
+          range: { fromCycle: 2, toCycle: 1 },
+          includeTail: false,
+        }),
+      ).toEqual({
+        ok: false,
+        error: 'Zakres eksportu musi spełniać 0 ≤ od < do ≤ 4.',
+      });
+      let finish: (value: null) => void = () => {};
+      fake.renderTimelineExport.mockImplementation(
+        () => new Promise((resolve) => { finish = resolve; }),
+      );
+      const pending = engine.exportTrackAudio(basePlan, { includeTail: false });
+      await vi.waitFor(() => expect(fake.renderTimelineExport).toHaveBeenCalled());
+      engine.cancelExport();
+      finish(null);
+      expect(await pending).toEqual({ ok: false, error: 'Eksport został anulowany.' });
+    });
+  });
+
 });

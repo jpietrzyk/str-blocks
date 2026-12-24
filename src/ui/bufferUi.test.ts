@@ -16,11 +16,12 @@ describe('bufferUi', () => {
     });
   });
 
-  it('parsuje tylko całkowite cykle', () => {
+  it('parsuje ułamkowe cykle', () => {
     expect(parseBufferCycleText('12')).toBe(12);
     expect(parseBufferCycleText(' 0 ')).toBe(0);
+    expect(parseBufferCycleText('1.5')).toBe(1.5);
+    expect(parseBufferCycleText('2,25')).toBe(2.25);
     expect(parseBufferCycleText('-1')).toBeUndefined();
-    expect(parseBufferCycleText('1.5')).toBeUndefined();
     expect(parseBufferCycleText('abc')).toBeUndefined();
   });
 
@@ -44,8 +45,8 @@ describe('bufferUi', () => {
 
   it('przycina cykl do zakresu i opisuje przekształcenie', () => {
     expect(clampCycleToBuffer(-1, { fromCycle: 2, toCycle: 6 })).toBe(2);
-    expect(clampCycleToBuffer(6, { fromCycle: 2, toCycle: 6 })).toBe(5);
-    expect(clampCycleToBuffer(3.7, { fromCycle: 2, toCycle: 6 })).toBe(3);
+    expect(clampCycleToBuffer(6, { fromCycle: 2, toCycle: 6 })).toBe(5.999999);
+    expect(clampCycleToBuffer(3.7, { fromCycle: 2, toCycle: 6 })).toBe(3.7);
     expect(
       bufferTransformSummary({ mode: 'tape', rate: 0.75, reverse: true, grainMs: 60, density: 4 }),
     ).toBe('taśma 0.75× wstecz');

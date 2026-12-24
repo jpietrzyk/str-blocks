@@ -4,6 +4,8 @@ import type {
   BufferRenderRange,
   BufferTransform,
 } from '../domain/bufferPlayback';
+import type { ExportRange } from '../domain/export';
+import type { EffectiveMix, MixOverrides } from '../domain/mix';
 
 export interface StrudelInitOptions {
   onEvalError?: (error: unknown) => void;
@@ -14,10 +16,21 @@ export interface StrudelInitOptions {
   [key: string]: unknown;
 }
 
+export interface PatternClipBlock {
+  id: string;
+  pattern: unknown;
+  offset: number;
+  overrides: MixOverrides;
+}
+
 export interface PatternClip {
   start: number;
   length: number;
-  patterns: unknown[];
+  offset?: number;
+  overrides?: MixOverrides;
+  blocks?: PatternClipBlock[];
+  /** Starszy format bez metadanych per blok; nadal obsługiwany przez runtime. */
+  patterns?: unknown[];
 }
 
 export interface ScrubEvent {
@@ -46,6 +59,11 @@ export interface PreparedEventSlice {
   audibleEndCycles: number;
 }
 
+export interface TrackMixSnapshot {
+  masterGain: number;
+  occurrences: Record<string, EffectiveMix>;
+}
+
 export interface EffectTailRenderOptions {
   cps: number;
   atCycle: number;
@@ -66,6 +84,7 @@ export interface BufferRenderOptions {
   cps: number;
   fromCycle: number;
   toCycle: number;
+  masterGain?: number;
   isCancelled?: () => boolean;
 }
 
@@ -76,6 +95,27 @@ export interface RenderedTimelineBuffer {
   cps: number;
   sourceSeconds: number;
   peak: number;
+  renderMs: number;
+}
+
+export interface ExportRenderOptions {
+  cps: number;
+  fromCycle: number;
+  toCycle: number;
+  includeTail: boolean;
+  masterGain: number;
+  isCancelled?: () => boolean;
+}
+
+export interface RenderedTrackExport {
+  buffer: AudioBuffer;
+  sampleRate: number;
+  range: ExportRange;
+  cps: number;
+  sourceSeconds: number;
+  tailSeconds: number;
+  peak: number;
+  normalizedGain: number;
   renderMs: number;
 }
 
@@ -102,6 +142,7 @@ export interface StrudelRuntime {
     effectTails?: PreparedEffectTail[],
   ): unknown;
   playPattern(pattern: unknown): Promise<unknown>;
+  setTrackMix(snapshot: TrackMixSnapshot): void;
   currentCycle(): number | null;
   hush(): void;
   queryScrubEvents(
@@ -131,6 +172,10 @@ export interface StrudelRuntime {
     pattern: unknown,
     options: BufferRenderOptions,
   ): Promise<RenderedTimelineBuffer | null>;
+  renderTimelineExport(
+    pattern: unknown,
+    options: ExportRenderOptions,
+  ): Promise<RenderedTrackExport | null>;
   startBufferPlayback(
     buffer: RenderedTimelineBuffer,
     options: BufferPlaybackOptions,

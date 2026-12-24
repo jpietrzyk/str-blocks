@@ -202,10 +202,138 @@ describe('timelinePattern', () => {
       strudelRuntime.timelinePattern([{ start: 0, length: 2, patterns: [s('bd')] }], 4, 4),
     ).toThrow(/Cykl startowy/);
     expect(() =>
-      strudelRuntime.timelinePattern([{ start: 0, length: 2, patterns: [s('bd')] }], 4, 1.5),
+      strudelRuntime.timelinePattern([{ start: 0, length: 2, patterns: [s('bd')] }], 4, 4.5),
     ).toThrow(/Cykl startowy/);
+    expect(() =>
+      strudelRuntime.timelinePattern([{ start: 0, length: 2, patterns: [s('bd')] }], 4, 1.5),
+    ).not.toThrow();
     expect(() =>
       strudelRuntime.timelinePattern([{ start: 0, length: 2, patterns: [s('bd')] }], 4, -1),
     ).toThrow(/Cykl startowy/);
   });
+  it('obsługuje ułamkowy start/długość klipu i offset fazy', () => {
+    const pattern = s('a b c d');
+    const timeline = strudelRuntime.timelinePattern(
+      [
+        {
+          start: 0.5,
+          length: 1.5,
+          offset: 0.25,
+          overrides: {},
+          blocks: [{ id: 'lead', pattern, offset: 0, overrides: {} }],
+        },
+      ],
+      3,
+    );
+
+    expect(events(timeline, 0, 3)).toEqual([
+      { begin: 0.5, end: 0.75, value: 'b' },
+      { begin: 0.75, end: 1, value: 'c' },
+      { begin: 1, end: 1.25, value: 'd' },
+      { begin: 1.25, end: 1.5, value: 'a' },
+      { begin: 1.5, end: 1.75, value: 'b' },
+      { begin: 1.75, end: 2, value: 'c' },
+    ]);
+  });
+
+  it('dodaje offset bloku do offsetu klipu i zaczyna od właściwej fazy', () => {
+    const timeline = strudelRuntime.timelinePattern(
+      [
+        {
+          start: 0,
+          length: 1,
+          offset: 0.25,
+          overrides: {},
+          blocks: [{ id: 'lead', pattern: s('a b c d'), offset: 0.25, overrides: {} }],
+        },
+      ],
+      2,
+    );
+
+    expect(events(timeline, 0, 2)).toEqual([
+      { begin: 0, end: 0.25, value: 'c' },
+      { begin: 0.25, end: 0.5, value: 'd' },
+      { begin: 0.5, end: 0.75, value: 'a' },
+      { begin: 0.75, end: 1, value: 'b' },
+    ]);
+  });
+
+  it('stosuje gain/pan i mute/solo per wystąpienie oraz aktualizuje miks na żywo', () => {
+    const timeline = strudelRuntime.timelinePattern(
+      [
+        {
+          start: 0,
+          length: 2,
+          offset: 0,
+          overrides: {},
+          blocks: [
+            { id: 'drums', pattern: (s('bd') as unknown as { gain(value: number): unknown }).gain(0.5), offset: 0, overrides: {} },
+            { id: 'bass', pattern: s('bass'), offset: 0, overrides: {} },
+          ],
+        },
+      ],
+      2,
+    ) as Queryable;
+
+    const mixOf = (hap: HapLike) => hap.value;
+    strudelRuntime.setTrackMix({
+      masterGain: 1,
+      occurrences: {
+        '0:drums': {
+          gain: 0.5,
+          pan: -0.25,
+          mute: false,
+          solo: false,
+          room: undefined,
+          delay: undefined,
+          audible: true,
+        },
+        '0:bass': {
+          gain: 2,
+          pan: undefined,
+          mute: false,
+          solo: false,
+          room: 0.3,
+          delay: undefined,
+          audible: false,
+        },
+      },
+    });
+
+    let haps = timeline.queryArc(0, 1);
+    expect(haps.map((hap) => hap.value.s)).toEqual(['bd']);
+    expect(mixOf(haps[0])).toMatchObject({ gain: 0.25, pan: -0.25, s: 'bd' });
+
+    strudelRuntime.setTrackMix({
+      masterGain: 1,
+      occurrences: {
+        '0:drums': {
+          gain: 1,
+          pan: undefined,
+          mute: false,
+          solo: false,
+          room: undefined,
+          delay: undefined,
+          audible: true,
+        },
+        '0:bass': {
+          gain: 2,
+          pan: undefined,
+          mute: false,
+          solo: false,
+          room: 0.3,
+          delay: undefined,
+          audible: true,
+        },
+      },
+    });
+    haps = timeline.queryArc(0, 1);
+    expect(haps.map((hap) => hap.value.s).sort()).toEqual(['bass', 'bd']);
+    const bass = haps.find((hap) => hap.value.s === 'bass')!;
+    const drums = haps.find((hap) => hap.value.s === 'bd')!;
+    expect(bass.value).toMatchObject({ gain: 2, room: 0.3 });
+    expect(drums.value.gain).toBe(0.5);
+    strudelRuntime.setTrackMix({ masterGain: 1, occurrences: {} });
+  });
+
 });

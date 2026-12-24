@@ -1,4 +1,5 @@
 import type { PlaybackPosition } from '../domain/playback';
+import { roundCycle } from '../domain/cycles';
 import { bufferTransformSummary } from './bufferUi';
 import type { PlayingState, ScrubUiState } from './types';
 import { usePlayhead } from './usePlayhead';
@@ -11,6 +12,10 @@ interface PlayerBarProps {
   error: string | null;
   getTrackPosition: () => PlaybackPosition | null;
   onStop: () => void;
+}
+
+function formatCycle(value: number): string {
+  return roundCycle(value).toFixed(6).replace(/0+$/, '').replace(/\.$/, '') || '0';
 }
 
 export function PlayerBar({
@@ -26,7 +31,7 @@ export function PlayerBar({
   const playhead = usePlayhead(trackInfo?.sessionId ?? null, getTrackPosition);
   let cycle: number | undefined;
   if (trackInfo) {
-    cycle = Math.floor(playhead ?? trackInfo.startCycle);
+    cycle = roundCycle(playhead ?? trackInfo.startCycle);
   }
   const active = playing !== null || scrub !== null;
 
@@ -46,7 +51,7 @@ export function PlayerBar({
                   className="player-position"
                   aria-label={`Pozycja ${scrub.cycle} z ${scrub.totalLength}`}
                 >
-                  cykl {scrub.cycle} / {scrub.totalLength}
+                  cykl {formatCycle(scrub.cycle)} / {formatCycle(scrub.totalLength)}
                 </span>
               </>
             ) : (
@@ -56,7 +61,7 @@ export function PlayerBar({
                   className="player-position"
                   aria-label={`Pozycja ${scrub.cycle} z ${scrub.totalLength}`}
                 >
-                  cykl {scrub.cycle} / {scrub.totalLength}
+                  cykl {formatCycle(scrub.cycle)} / {formatCycle(scrub.totalLength)}
                 </span>
               </>
             )
@@ -76,7 +81,7 @@ export function PlayerBar({
                   className="player-position"
                   aria-label={`Pozycja ${cycle} z ${trackInfo.totalLength}`}
                 >
-                  cykl {cycle} / {trackInfo.totalLength}
+                  cykl {formatCycle(cycle)} / {formatCycle(trackInfo.totalLength)}
                 </span>
               )}
             </>

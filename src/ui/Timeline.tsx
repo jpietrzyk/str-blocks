@@ -13,6 +13,13 @@ import {
   type PlaybackPosition,
 } from '../domain/playback';
 import type { BufferRenderRange } from '../domain/bufferPlayback';
+import {
+  maxStartCycle as getMaxStartCycle,
+  roundCycle,
+  snapCycle,
+  TRACK_CYCLE_STEP,
+  TRACK_GRID_FINE_STEP,
+} from '../domain/cycles';
 import { clampScrubCycle, SCRUB_DRAG_THRESHOLD_PX } from '../domain/scrub';
 import type { TrackDraft } from './trackDraft';
 import { usePlayhead } from './usePlayhead';
@@ -25,6 +32,10 @@ import {
 } from './timelineLayout';
 
 const MIN_CANVAS_CYCLES = 4;
+
+function formatCycle(value: number): string {
+  return roundCycle(value).toFixed(6).replace(/0+$/, '').replace(/\.$/, '') || '0';
+}
 
 function getNoPosition(): PlaybackPosition | null {
   return null;
@@ -104,8 +115,8 @@ export function Timeline({
   const clips = assignTimelineLanes(draft.sections);
   const totalCycles = clips.reduce((max, clip) => Math.max(max, clip.start + clip.length), 0);
   const canvasCycles = Math.max(MIN_CANVAS_CYCLES, Math.ceil(totalCycles));
-  const seekTotal = Number.isFinite(totalCycles) && totalCycles > 0 ? Math.floor(totalCycles) : 0;
-  const maxCycle = Math.max(seekTotal - 1, 0);
+  const seekTotal = Number.isFinite(totalCycles) && totalCycles > 0 ? roundCycle(totalCycles) : 0;
+  const maxCycle = getMaxStartCycle(seekTotal);
   const targetCycle = clampStartCycle(startCycle, seekTotal);
   const scrubbing = scrubPreview !== null && seekTotal > 0;
   const connectedPlayhead = usePlayhead(scrubbing ? null : playbackSessionId, getTrackPosition);
@@ -154,6 +165,7 @@ export function Timeline({
 
   useEffect(() => {
     callbacksRef.current = { onScrubStart, onScrubMove, onScrubEnd, onScrubCancel };
+    // eslint-disable-next-line react-hooks/immutability
     cancelScrubRef.current = cancelScrubGesture;
   });
 
@@ -457,12 +469,18 @@ export function Timeline({
     if (!drag || event.pointerId !== drag.pointerId) {
       return;
     }
-    const delta = Math.round((event.clientX - drag.startX) / TIMELINE_PX_PER_CYCLE);
+    const step = event.altKey ? TRACK_GRID_FINE_STEP : TRACK_CYCLE_STEP;
+    const delta = (event.clientX - drag.startX) / TIMELINE_PX_PER_CYCLE;
     if (drag.mode === 'move') {
-      const start = Math.max(0, drag.originStart + delta);
+      const start = snapCycle(drag.originStart + delta, step, 0);
       onChangeClip(drag.index, start, drag.originLength);
     } else {
-      const length = Math.max(1, drag.originLength + delta);
+      const end = snapCycle(
+        drag.originStart + drag.originLength + delta,
+        step,
+        drag.originStart + TRACK_GRID_FINE_STEP,
+      );
+      const length = roundCycle(Math.max(TRACK_GRID_FINE_STEP, end - drag.originStart));
       onChangeClip(drag.index, drag.originStart, length);
     }
   }
@@ -497,7 +515,7 @@ export function Timeline({
       return;
     }
     const rect = event.currentTarget.getBoundingClientRect();
-    const rawCycle = Math.floor((event.clientX - rect.left) / TIMELINE_PX_PER_CYCLE);
+    const rawCycle = (event.clientX - rect.left) / TIMELINE_PX_PER_CYCLE;
     const cycle = clampStartCycle(rawCycle, seekTotal);
     onSeek?.(cycle);
   }
@@ -540,11 +558,11 @@ export function Timeline({
         <h3>Timeline</h3>
         <span className="timeline-position">
           {scrubbing && displayPlayhead !== null
-            ? `Scratch: cykl ${Math.floor(displayPlayhead)} / ${seekTotal}`
+            ? `Scratch: cykl ${formatCycle(displayPlayhead)} / ${formatCycle(seekTotal)}`
             : basePlaying && basePlayhead !== null
-              ? `Pozycja: cykl ${Math.floor(basePlayhead)} / ${seekTotal}`
+              ? `Pozycja: cykl ${formatCycle(basePlayhead)} / ${formatCycle(seekTotal)}`
               : seekTotal > 0
-                ? `Start: cykl ${targetCycle} / ${seekTotal}`
+                ? `Start: cykl ${formatCycle(targetCycle)} / ${formatCycle(seekTotal)}`
                 : 'Brak cykli'}
         </span>
         <span className="field-hint">Cykle · takt co 4 cykle · nakładające się klipy na osobnych torach</span>
@@ -585,7 +603,7 @@ export function Timeline({
             aria-valuemin={0}
             aria-valuemax={maxCycle}
             aria-valuenow={rulerValue}
-            aria-valuetext={`Cykl ${rulerValue} z ${Math.max(seekTotal - 1, 0)}`}
+            aria-valuetext={`Cykl ${formatCycle(rulerValue)} z ${formatCycle(maxCycle)}`}
             onKeyDown={handleRulerKeyDown}
           >
             {ticks.map((cycle) => (
@@ -625,7 +643,7 @@ export function Timeline({
                     aria-label={`Klip ${label} (start ${clip.start}, długość ${clip.length})`}
                     aria-pressed={selected}
                     aria-current={active ? 'true' : undefined}
-                    title={`${label} · ${clip.start}–${clip.start + clip.length} · ${clip.section.blocks.join(', ') || 'cisza'}`}
+                    title={`${label} · ${clip.start}–${clip.start + clip.length} · ${clip.section.blocks.map((block) => block.id).join(', ') || 'cisza'}`}
                     onClick={() => onSelect(clip.index)}
                     onPointerDown={(event) => startDrag(event, clip, 'move')}
                     onPointerMove={handlePointerMove}
@@ -637,7 +655,7 @@ export function Timeline({
                       }
                       event.preventDefault();
                       const delta = event.key === 'ArrowLeft' ? -1 : 1;
-                      onChangeClip(clip.index, Math.max(0, clip.start + delta), clip.length);
+                      onChangeClip(clip.index, Math.max(0, roundCycle(clip.start + delta)), clip.length);
                     }}
                   >
                     <span className="timeline-clip-name">{label}</span>
@@ -659,7 +677,11 @@ export function Timeline({
                         event.preventDefault();
                         event.stopPropagation();
                         const delta = event.key === 'ArrowLeft' ? -1 : 1;
-                        onChangeClip(clip.index, clip.start, Math.max(1, clip.length + delta));
+                        onChangeClip(
+                          clip.index,
+                          clip.start,
+                          roundCycle(Math.max(TRACK_GRID_FINE_STEP, clip.length + delta)),
+                        );
                       }}
                     />
                   </button>
