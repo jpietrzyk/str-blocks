@@ -18,8 +18,9 @@ export interface StrudelRuntime {
   initStrudel(options?: StrudelInitOptions): Promise<unknown>;
   evaluate(code: string, autoplay?: boolean): Promise<unknown>;
   evaluatePattern(code: string): Promise<unknown>;
-  timelinePattern(clips: PatternClip[], totalLength: number): unknown;
+  timelinePattern(clips: PatternClip[], totalLength: number, startCycle?: number): unknown;
   playPattern(pattern: unknown): Promise<unknown>;
+  currentCycle(): number | null;
   hush(): void;
 }
 
@@ -27,4 +28,8 @@ export type PlayResult = { ok: true } | { ok: false; error: string };
 
 export interface PlayOptions {
   cpm?: number;
+}
+
+export interface PlayTrackOptions {
+  startCycle?: number;
 }

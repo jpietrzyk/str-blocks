@@ -91,7 +91,18 @@ sections:
 - `cpm` tracka jest źródłem prawdy tempa i nadpisuje tempo pojedynczych bloków.
 - `id` jest równy nazwie pliku; zmiana `id` zmienia nazwę pliku. Nieznane pola są zachowywane.
 - Brakujące bloki są pokazywane jako problem w edytorze i blokują odsłuch tracka.
-- Odtwarzanie startuje zawsze od cyklu 0 i zatrzymuje je przycisk Stop.
+- Odtwarzanie można wystartować z cyklu 0 lub z wybranego cyklu; w trakcie gry działa live seek bez ponownego kompilowania bloków.
+- Pozycję odtwarzania pokazuje pasek odtwarzacza (`cykl N / total`), a timeline rysuje playhead i podświetla wszystkie aktywne w danej chwili klipy.
+
+### Pozycja odtwarzania, seek i aktywny klip
+
+- Pole **Start / szukaj (cykl)** w edytorze przyjmuje liczbę całkowitą z zakresu `0..total-1`. **▶ Zagraj** startuje od tej pozycji; przy błędnej wartości odtwarzanie jest zablokowane i pokazuje się komunikat.
+- Kliknięcie linijki czasu lub pustego obszaru toru ustawia cel startu, gdy track nie gra, albo wykonuje seek, gdy track gra. Kliknięcia i przeciąganie klipów nadal służą tylko do zaznaczania i edycji.
+- Linijka jest fokusowalna: `←`/`→` zmieniają cel o 1 cykl (`Shift` o 4), `Home`/`End` skaczą na skrajne cykle, a `Enter` zatwierdza seek w trakcie odtwarzania. W polu liczbowym działa `Enter`, a przy grze także przycisk **Przejdź**.
+- Podświetlane są wszystkie klipy, których przedział `[start, stop)` obejmuje bieżący cykl — również nakładające się i puste (cisza). Aktywny klip ma inny styl niż zaznaczony do edycji i atrybut `aria-current`.
+- Seek startuje z fazą wynikającą z pozycji na timelineie: klip `[8, 16)` uruchomiony od cyklu `12` gra od fazy `4` swojego wzorca. Po dojściu do końca tracka pętla wraca do `0`, a po pełnym okresie `total` znów do pozycji seeku.
+- Jeśli w chwili seeku trwa długie zdarzenie rozpoczęte wcześniej (np. `s("bd").slow(4)`), nie dostanie ono ponownego onsetu — dźwięk pojawi się od następnego ataku. To ograniczenie modelu patternów Strudela.
+- Zmiana CPM, startu/długości klipu lub listy bloków w trakcie odtwarzania z edytora zatrzymuje grę, żeby playhead i podświetlanie odpowiadały faktycznie granemu planowi. Zmiana nazwy lub `id` nie zatrzymuje odtwarzania.
 
 ## Stack
 
@@ -109,7 +120,7 @@ Przy starcie silnik rejestruje syntezatory, brzmienia ZZFX, instrumenty General 
 ## Ograniczenia MVP
 
 - Tylko Chromium (brak fallbacku dla Firefoksa/Safari).
-- Brak przewijania/seekowania odtwarzania i podświetlania aktywnego klipu, overrides per blok/sekcja (gain, mute/solo, efekty), miksera i eksportu audio. Pozycje klipów są całkowitoliczbowe (bez ułamkowych przesunięć i swingu).
+- Brak ciągłego scrubowania dźwięku podczas przeciągania, automatycznego przewijania timeline'u za playheadem i retriggerowania długich zdarzeń rozpoczętych przed pozycją seeku. Brak overrides per blok/sekcja (gain, mute/solo, efekty), miksera i eksportu audio. Pozycje klipów są całkowitoliczbowe (bez ułamkowych przesunięć i swingu).
 - Brak automatycznej propagacji zmiany `id`/usunięcia bloku do tracków — wiszące referencje są pokazywane jako brakujące bloki.
 - Domyślne brzmienia i sample wymagają internetu (soundfonty `gm_*` dociągają pliki przy pierwszym użyciu); pełny offline nie jest jeszcze obsługiwany.
 - Brak integracji z Gitem w UI — pliki commitujesz sam.

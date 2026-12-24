@@ -120,12 +120,12 @@ getTrackPosition(): PlaybackPosition | null;
 
 ## Etapy
 
-- [ ] **1. Spike i kontrakt seek/clock** — testami `timelinePattern` potwierdzić `.early(S)`: start w środku klipu zachowuje fazę, przerwy i nakładanie działają, pętla wraca do `S` po `total`, start w ciszy nie gra; opisać zachowanie długich zdarzeń. Sprawdzić `currentCycle()` na starcie, Stopie i restarcie schedulera oraz dopisać brakujące typy Strudela.
-- [ ] **2. Czysta logika pozycji** — dodać `src/domain/playback.ts` i testy normalizacji, zawijania, walidacji/clamp startu oraz aktywnych klipów na granicach, nakładaniu i pustych klipach.
-- [ ] **3. Runtime i silnik** — rozszerzyć `timelinePattern`, dodać `currentCycle`, sesję i `seekTrack`/`getTrackPosition` w `AudioEngine`; testy z atrapą runtime (start z offsetem, brak ponownej ewaluacji bloków przy seeku, mapa pozycji, Stop, błędny zakres, wyścigi seek/stop).
-- [ ] **4. Sesja w App i PlayerBar** — dodać metadane sesji, start z `startCycle`, live seek przez `seekTrack`, hook `usePlayhead`, wyświetlanie `cykl N / total`, zatrzymanie przy zmianie planu, dopasowanie szkicu do grającej wersji; testy integracyjne App i aktualizacja atrap silnika.
-- [ ] **5. Timeline UI** — znacznik playhead i startu, podświetlanie aktywnych klipów (także wielu i ciszy), klik linijki, obsługa klawiatury, pole „Start / szukaj (cykl)”, style i atrybuty dostępności; testy renderowania, klików, walidacji i zaznaczenia.
-- [ ] **6. Dopracowanie, dokumentacja i smoke** — README, pełne `pnpm test`, `pnpm lint`, `pnpm build` oraz ręczny smoke w Chromium: start od cyklu 0 i ze środka klipu, live seek w trakcie gry, zawinięcie pętli, nakładające się klipy, przerwa, Stop, powtórny start, edycja szkicu w trakcie gry, track bez bloków/błędny oraz brak zmian dla bloków solo.
+- [x] **1. Spike i kontrakt seek/clock** — testami `timelinePattern` potwierdzić `.early(S)`: start w środku klipu zachowuje fazę, przerwy i nakładanie działają, pętla wraca do `S` po `total`, start w ciszy nie gra; opisać zachowanie długich zdarzeń. Sprawdzić `currentCycle()` na starcie, Stopie i restarcie schedulera oraz dopisać brakujące typy Strudela.
+- [x] **2. Czysta logika pozycji** — dodać `src/domain/playback.ts` i testy normalizacji, zawijania, walidacji/clamp startu oraz aktywnych klipów na granicach, nakładaniu i pustych klipach.
+- [x] **3. Runtime i silnik** — rozszerzyć `timelinePattern`, dodać `currentCycle`, sesję i `seekTrack`/`getTrackPosition` w `AudioEngine`; testy z atrapą runtime (start z offsetem, brak ponownej ewaluacji bloków przy seeku, mapa pozycji, Stop, błędny zakres, wyścigi seek/stop).
+- [x] **4. Sesja w App i PlayerBar** — dodać metadane sesji, start z `startCycle`, live seek przez `seekTrack`, hook `usePlayhead`, wyświetlanie `cykl N / total`, zatrzymanie przy zmianie planu, dopasowanie szkicu do grającej wersji; testy integracyjne App i aktualizacja atrap silnika.
+- [x] **5. Timeline UI** — znacznik playhead i startu, podświetlanie aktywnych klipów (także wielu i ciszy), klik linijki, obsługa klawiatury, pole „Start / szukaj (cykl)”, style i atrybuty dostępności; testy renderowania, klików, walidacji i zaznaczenia.
+- [x] **6. Dopracowanie, dokumentacja i smoke** — README, pełne `pnpm test`, `pnpm lint`, `pnpm build` oraz ręczny smoke w Chromium: start od cyklu 0 i ze środka klipu, live seek w trakcie gry, zawinięcie pętli, nakładające się klipy, przerwa, Stop, powtórny start, edycja szkicu w trakcie gry, track bez bloków/błędny oraz brak zmian dla bloków solo.
 
 ## Kryteria ukończenia
 

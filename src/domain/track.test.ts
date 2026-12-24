@@ -7,6 +7,7 @@ import {
   parseTrackIdFromFileName,
   serializeTrack,
   trackFileName,
+  trackPlaybackSignature,
   trackTimelineLength,
   uniqueTrackId,
   validateTrackForSave,
@@ -274,5 +275,30 @@ describe('track format', () => {
       ok: false,
       errors: ['Track musi zawierać co najmniej jeden blok.'],
     });
+  });
+
+  it('sygnatura planu zależy od tempa i klipów, ale nie od nazw', () => {
+    const base: Track = {
+      id: 'set',
+      name: 'Set',
+      cpm: 30,
+      sections: [{ name: 'A', start: 0, length: 4, blocks: ['bass'], extra: {} }],
+      extra: {},
+    };
+    const renamed: Track = { ...base, name: 'Inna nazwa', sections: [{ ...base.sections[0], name: 'B' }] };
+    const moved: Track = {
+      ...base,
+      sections: [{ ...base.sections[0], start: 2 }],
+    };
+    const faster: Track = { ...base, cpm: 31 };
+    const differentBlocks: Track = {
+      ...base,
+      sections: [{ ...base.sections[0], blocks: ['bass', 'drums'] }],
+    };
+
+    expect(trackPlaybackSignature(renamed)).toBe(trackPlaybackSignature(base));
+    expect(trackPlaybackSignature(moved)).not.toBe(trackPlaybackSignature(base));
+    expect(trackPlaybackSignature(faster)).not.toBe(trackPlaybackSignature(base));
+    expect(trackPlaybackSignature(differentBlocks)).not.toBe(trackPlaybackSignature(base));
   });
 });

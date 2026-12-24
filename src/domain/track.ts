@@ -144,6 +144,17 @@ export function trackTimelineLength(track: Pick<Track, 'sections'>): number {
   return total;
 }
 
+export function trackPlaybackSignature(track: Pick<Track, 'cpm' | 'sections'>): string {
+  return JSON.stringify({
+    cpm: track.cpm,
+    clips: track.sections.map((section) => ({
+      start: section.start,
+      length: section.length,
+      blockIds: section.blocks,
+    })),
+  });
+}
+
 export function parseTrack(source: string): Track {
   const text = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   let data: unknown;

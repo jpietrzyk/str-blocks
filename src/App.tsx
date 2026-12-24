@@ -10,6 +10,7 @@ import {
 import {
   buildTrackPlayback,
   createTrackTemplate,
+  trackPlaybackSignature,
   uniqueTrackId,
   validateTrackForSave,
   type Track,
@@ -50,6 +51,13 @@ interface EditorState {
 interface TrackEditorState {
   draft: TrackDraft | null;
   baseline: string | null;
+  identity: number;
+}
+
+let nextTrackEditorIdentity = 0;
+
+function createTrackEditorState(draft: TrackDraft | null, baseline: string | null): TrackEditorState {
+  return { draft, baseline, identity: ++nextTrackEditorIdentity };
 }
 
 function isDraftDirty(editor: EditorState): boolean {
@@ -72,6 +80,21 @@ function sortTracks(tracks: Track[]): Track[] {
   return [...tracks].sort((a, b) => a.name.localeCompare(b.name));
 }
 
+function draftBelongsToPlayingTrack(
+  playing: PlayingState | null,
+  draft: TrackDraft | null,
+  identity: number,
+): boolean {
+  if (!playing || playing.kind !== 'track' || !draft) {
+    return false;
+  }
+  if (playing.track?.draftIdentity === identity) {
+    return true;
+  }
+  const draftId = draft.id.trim();
+  return draft.originalId === playing.id || (draftId !== '' && draftId === playing.id);
+}
+
 export default function App() {
   const [supported] = useState(() => isFileSystemAccessSupported());
   const [remembered, setRemembered] = useState<FsWorkspace | null>(null);
@@ -87,7 +110,9 @@ export default function App() {
   const [trackQuery, setTrackQuery] = useState('');
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState>({ draft: null, baseline: null });
-  const [trackEditor, setTrackEditor] = useState<TrackEditorState>({ draft: null, baseline: null });
+  const [trackEditor, setTrackEditor] = useState<TrackEditorState>(() =>
+    createTrackEditorState(null, null),
+  );
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [trackSaving, setTrackSaving] = useState(false);
@@ -96,11 +121,26 @@ export default function App() {
   const [playBusy, setPlayBusy] = useState(false);
   const [playError, setPlayError] = useState<string | null>(null);
   const playRequestRef = useRef(0);
+  const playSessionRef = useRef(0);
 
   const draft = editor.draft;
   const dirty = isDraftDirty(editor);
   const trackDraft = trackEditor.draft;
   const trackDirty = isTrackDraftDirty(trackEditor);
+  const getTrackPosition = useCallback(() => audioEngine.getTrackPosition(), []);
+  const trackPlaybackSessionId =
+    playing?.kind === 'track' && playing.track ? playing.track.sessionId : null;
+  const editorTrackPlaying = useMemo(() => {
+    if (
+      playing?.kind !== 'track' ||
+      playing.track === undefined ||
+      trackDraft === null ||
+      !draftBelongsToPlayingTrack(playing, trackDraft, trackEditor.identity)
+    ) {
+      return false;
+    }
+    return trackPlaybackSignature(buildTrackFromDraft(trackDraft)) === playing.track.planSignature;
+  }, [playing, trackDraft, trackEditor.identity]);
 
   useEffect(() => {
     void audioEngine.preload().catch(() => {});
@@ -163,7 +203,7 @@ export default function App() {
     setTrackListing(null);
     setMode('blocks');
     setEditor({ draft: null, baseline: null });
-    setTrackEditor({ draft: null, baseline: null });
+    setTrackEditor(createTrackEditorState(null, null));
     setSaveError(null);
     setTrackSaveError(null);
     setQuery('');
@@ -186,7 +226,9 @@ export default function App() {
       const firstTrack = sortTracks(nextTrackListing.tracks)[0];
       if (firstTrack) {
         const nextTrackDraft = draftFromTrack(firstTrack);
-        setTrackEditor({ draft: nextTrackDraft, baseline: trackDraftSignature(nextTrackDraft) });
+        setTrackEditor(
+          createTrackEditorState(nextTrackDraft, trackDraftSignature(nextTrackDraft)),
+        );
       }
     } catch (error) {
       setWorkspaceError(errorMessage(error));
@@ -203,7 +245,7 @@ export default function App() {
 
   const selectTrackInternal = useCallback((track: Track) => {
     const nextDraft = draftFromTrack(track);
-    setTrackEditor({ draft: nextDraft, baseline: trackDraftSignature(nextDraft) });
+    setTrackEditor(createTrackEditorState(nextDraft, trackDraftSignature(nextDraft)));
     setTrackSaveError(null);
   }, []);
 
@@ -236,10 +278,13 @@ export default function App() {
         : undefined;
       const nextTrack = found ?? sorted[0];
       if (!nextTrack) {
-        return { draft: null, baseline: null };
+        return createTrackEditorState(null, null);
       }
       const nextDraft = draftFromTrack(nextTrack);
-      return { draft: nextDraft, baseline: trackDraftSignature(nextDraft) };
+      if (found && currentTrack?.originalId === nextTrack.id) {
+        return { ...current, draft: nextDraft, baseline: trackDraftSignature(nextDraft) };
+      }
+      return createTrackEditorState(nextDraft, trackDraftSignature(nextDraft));
     });
   }
 
@@ -459,11 +504,20 @@ export default function App() {
     const existingIds = tracks.map((track) => track.id);
     const id = uniqueTrackId('nowy-track', existingIds);
     const track = createTrackTemplate(id, 'Nowy track');
-    setTrackEditor({ draft: draftFromTrack(track, null), baseline: null });
+    setTrackEditor(createTrackEditorState(draftFromTrack(track, null), null));
     setTrackSaveError(null);
   }
 
   function handleTrackDraftChange(nextDraft: TrackDraft) {
+    if (
+      playing?.kind === 'track' &&
+      playing.track !== undefined &&
+      trackDraft !== null &&
+      draftBelongsToPlayingTrack(playing, trackDraft, trackEditor.identity) &&
+      trackPlaybackSignature(buildTrackFromDraft(nextDraft)) !== playing.track.planSignature
+    ) {
+      handleStop();
+    }
     setTrackEditor((current) => ({ ...current, draft: nextDraft }));
     setTrackSaveError(null);
   }
@@ -488,11 +542,17 @@ export default function App() {
       return;
     }
     const savedDraft: TrackDraft = { ...trackDraft, id: track.id, name: track.name, originalId: track.id };
-    setTrackEditor({ draft: savedDraft, baseline: trackDraftSignature(savedDraft) });
+    setTrackEditor((current) => ({
+      ...current,
+      draft: savedDraft,
+      baseline: trackDraftSignature(savedDraft),
+    }));
     setPlaying((current) =>
       current &&
       current.kind === 'track' &&
-      (current.id === trackDraft.originalId || current.id === track.id)
+      (current.id === trackDraft.originalId ||
+        current.id === track.id ||
+        current.track?.draftIdentity === trackEditor.identity)
         ? { ...current, id: track.id, name: track.name }
         : current,
     );
@@ -536,9 +596,9 @@ export default function App() {
       const nextTrack = sortTracks(nextTrackListing.tracks)[0];
       if (nextTrack) {
         const nextDraft = draftFromTrack(nextTrack);
-        setTrackEditor({ draft: nextDraft, baseline: trackDraftSignature(nextDraft) });
+        setTrackEditor(createTrackEditorState(nextDraft, trackDraftSignature(nextDraft)));
       } else {
-        setTrackEditor({ draft: null, baseline: null });
+        setTrackEditor(createTrackEditorState(null, null));
       }
     } catch (error) {
       setWorkspaceError(errorMessage(error));
@@ -557,7 +617,7 @@ export default function App() {
     if (nextTrack) {
       selectTrackInternal(nextTrack);
     } else {
-      setTrackEditor({ draft: null, baseline: null });
+      setTrackEditor(createTrackEditorState(null, null));
       setTrackSaveError(null);
     }
   }
@@ -591,7 +651,12 @@ export default function App() {
     void playBlock(buildDraftBlock(draft), 'editor');
   }
 
-  async function playTrack(track: Track, source: PlaySource) {
+  async function playTrack(
+    track: Track,
+    source: PlaySource,
+    startCycle = 0,
+    draftIdentity?: number,
+  ) {
     const requestId = ++playRequestRef.current;
     setPlayError(null);
     const playback = buildTrackPlayback(track, blocks);
@@ -602,29 +667,66 @@ export default function App() {
       setPlayError(playback.errors.join(' '));
       return;
     }
+    const planSignature = trackPlaybackSignature(track);
     setPlayBusy(true);
-    const result = await audioEngine.playTrack(playback.plan);
+    const result = await audioEngine.playTrack(playback.plan, { startCycle });
     if (requestId !== playRequestRef.current) {
       return;
     }
     setPlayBusy(false);
     if (result.ok) {
-      setPlaying({ kind: 'track', id: track.id, name: track.name, source });
+      setPlaying({
+        kind: 'track',
+        id: track.id,
+        name: track.name,
+        source,
+        track: {
+          totalLength: playback.plan.totalLength,
+          planSignature,
+          startCycle,
+          sessionId: ++playSessionRef.current,
+          ...(draftIdentity !== undefined ? { draftIdentity } : {}),
+        },
+      });
     } else {
+      audioEngine.stop();
       setPlaying(null);
       setPlayError(result.error);
     }
   }
 
   function handlePlayTrackFromList(track: Track) {
-    void playTrack(track, 'track-list');
+    void playTrack(track, 'track-list', 0);
   }
 
-  function handlePlayTrackFromEditor() {
+  function handlePlayTrackFromEditor(startCycle: number) {
     if (!trackDraft) {
       return;
     }
-    void playTrack(buildTrackFromDraft(trackDraft), 'track-editor');
+    void playTrack(buildTrackFromDraft(trackDraft), 'track-editor', startCycle, trackEditor.identity);
+  }
+
+  async function handleSeekTrack(cycle: number) {
+    if (playing?.kind !== 'track' || !playing.track) {
+      return;
+    }
+    const requestId = ++playRequestRef.current;
+    setPlayError(null);
+    const result = await audioEngine.seekTrack(cycle);
+    if (requestId !== playRequestRef.current) {
+      return;
+    }
+    if (result.ok) {
+      setPlaying((current) =>
+        current && current.kind === 'track' && current.track
+          ? { ...current, track: { ...current.track, startCycle: cycle } }
+          : current,
+      );
+    } else {
+      audioEngine.stop();
+      setPlaying(null);
+      setPlayError(result.error);
+    }
   }
 
   function handleStop() {
@@ -762,19 +864,23 @@ export default function App() {
             <p className="muted content-placeholder">Wczytywanie tracków...</p>
           ) : trackDraft ? (
             <TrackEditor
+              identity={trackEditor.identity}
               draft={trackDraft}
               blocks={blocks}
               dirty={trackDirty}
               isNew={trackDraft.originalId === null}
               saving={trackSaving}
               busy={playBusy}
-              playing={playing?.kind === 'track' && playing.source === 'track-editor'}
+              playing={editorTrackPlaying}
+              playbackSessionId={editorTrackPlaying ? trackPlaybackSessionId : null}
+              getTrackPosition={getTrackPosition}
               error={trackSaveError}
               onChange={handleTrackDraftChange}
               onSave={() => void handleSaveTrack()}
               onDelete={() => void handleDeleteTrack()}
               onDiscard={handleDiscardTrack}
               onPlay={handlePlayTrackFromEditor}
+              onSeek={(cycle) => void handleSeekTrack(cycle)}
               onStop={handleStop}
             />
           ) : (
@@ -789,7 +895,13 @@ export default function App() {
         </main>
       </div>
 
-      <PlayerBar playing={playing} busy={playBusy} error={playError} onStop={handleStop} />
+      <PlayerBar
+        playing={playing}
+        busy={playBusy}
+        error={playError}
+        getTrackPosition={getTrackPosition}
+        onStop={handleStop}
+      />
     </div>
   );
 }
