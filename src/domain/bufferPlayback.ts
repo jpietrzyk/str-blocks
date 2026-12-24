@@ -1,3 +1,5 @@
+import { CYCLE_EPSILON, isValidCycleNumber, roundCycle } from './cycles';
+
 export const BUFFER_RENDER_MAX_SECONDS = 120;
 export const BUFFER_RENDER_PREROLL_SECONDS = 16;
 export const BUFFER_RENDER_TAIL_SECONDS = 16;
@@ -76,7 +78,7 @@ export function resolveBufferRenderPlan(
   totalLength: number,
   cps: number,
 ): BufferRenderPlanResult {
-  if (!Number.isFinite(totalLength) || totalLength < 1) {
+  if (!isValidCycleNumber(totalLength, { allowZero: false })) {
     return { ok: false, error: 'Track nie ma poprawnej długości.' };
   }
   if (!Number.isFinite(cps) || cps <= 0) {
@@ -84,17 +86,18 @@ export function resolveBufferRenderPlan(
   }
   if (
     !range ||
-    !Number.isInteger(range.fromCycle) ||
-    !Number.isInteger(range.toCycle) ||
-    range.fromCycle < 0 ||
-    range.toCycle > totalLength ||
-    range.toCycle <= range.fromCycle
+    !isValidCycleNumber(range.fromCycle, { allowZero: true }) ||
+    !isValidCycleNumber(range.toCycle, { allowZero: true }) ||
+    roundCycle(range.fromCycle) < 0 ||
+    roundCycle(range.toCycle) > roundCycle(totalLength) + CYCLE_EPSILON ||
+    roundCycle(range.toCycle) <= roundCycle(range.fromCycle)
   ) {
     return {
       ok: false,
-      error: `Zakres bufora musi spełniać 0 ≤ od < do ≤ ${totalLength} (cykle całkowite).`,
+      error: `Zakres bufora musi spełniać 0 ≤ od < do ≤ ${roundCycle(totalLength)}.`,
     };
   }
+  range = { fromCycle: roundCycle(range.fromCycle), toCycle: roundCycle(range.toCycle) };
   const sourceSeconds = (range.toCycle - range.fromCycle) / cps;
   if (!(sourceSeconds > 0) || sourceSeconds > BUFFER_RENDER_MAX_SECONDS + EPSILON) {
     return {
@@ -106,7 +109,7 @@ export function resolveBufferRenderPlan(
   }
   const prerollSeconds = range.fromCycle > 0 ? BUFFER_RENDER_PREROLL_SECONDS : 0;
   const prerollCycles = Math.ceil(prerollSeconds * cps);
-  const renderStartCycle = Math.max(0, range.fromCycle - prerollCycles);
+  const renderStartCycle = Math.max(0, roundCycle(range.fromCycle - prerollCycles));
   const actualPrerollSeconds = (range.fromCycle - renderStartCycle) / cps;
   const plan: BufferRenderPlan = {
     range: { fromCycle: range.fromCycle, toCycle: range.toCycle },

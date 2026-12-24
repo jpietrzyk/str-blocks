@@ -39,7 +39,9 @@ describe('resolveBufferRenderPlan', () => {
     expect(resolveBufferRenderPlan({ fromCycle: 2, toCycle: 2 }, 8, 0.5).ok).toBe(false);
     expect(resolveBufferRenderPlan({ fromCycle: 3, toCycle: 2 }, 8, 0.5).ok).toBe(false);
     expect(resolveBufferRenderPlan({ fromCycle: -1, toCycle: 2 }, 8, 0.5).ok).toBe(false);
-    expect(resolveBufferRenderPlan({ fromCycle: 1.5, toCycle: 2 }, 8, 0.5).ok).toBe(false);
+    expect(resolveBufferRenderPlan({ fromCycle: 1.5, toCycle: 2 }, 8, 0.5).ok).toBe(true);
+    expect(resolveBufferRenderPlan({ fromCycle: 0, toCycle: 8.5 }, 8, 0.5).ok).toBe(false);
+    expect(resolveBufferRenderPlan({ fromCycle: Number.NaN, toCycle: 2 }, 8, 0.5).ok).toBe(false);
     expect(resolveBufferRenderPlan({ fromCycle: 0, toCycle: 9 }, 8, 0.5).ok).toBe(false);
     expect(resolveBufferRenderPlan({ fromCycle: 0, toCycle: 8 }, 8, 0).ok).toBe(false);
     expect(resolveBufferRenderPlan({ fromCycle: 0, toCycle: 65 }, 128, 0.5).ok).toBe(false);

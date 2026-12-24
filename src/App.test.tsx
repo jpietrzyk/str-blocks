@@ -16,6 +16,10 @@ const engineMocks = vi.hoisted(() => ({
   stop: vi.fn(),
   updateTrackTransform: vi.fn(),
   clearBufferCache: vi.fn(),
+  getSampleRate: vi.fn(() => 48000),
+  updateTrackMix: vi.fn(() => ({ bufferInvalidated: false })),
+  cancelExport: vi.fn(),
+  exportTrackAudio: vi.fn(),
 }));
 
 interface FakeRemembered {
@@ -42,6 +46,10 @@ vi.mock('./audio/engine', () => ({
     stop = engineMocks.stop;
     updateTrackTransform = engineMocks.updateTrackTransform;
     clearBufferCache = engineMocks.clearBufferCache;
+    getSampleRate = engineMocks.getSampleRate;
+    updateTrackMix = engineMocks.updateTrackMix;
+    cancelExport = engineMocks.cancelExport;
+    exportTrackAudio = engineMocks.exportTrackAudio;
   },
 }));
 
@@ -111,6 +119,12 @@ beforeEach(() => {
   engineMocks.stop.mockReset();
   engineMocks.updateTrackTransform.mockReset();
   engineMocks.clearBufferCache.mockReset();
+  engineMocks.getSampleRate.mockReset();
+  engineMocks.getSampleRate.mockReturnValue(48000);
+  engineMocks.updateTrackMix.mockReset();
+  engineMocks.updateTrackMix.mockReturnValue({ bufferInvalidated: false });
+  engineMocks.cancelExport.mockReset();
+  engineMocks.exportTrackAudio.mockReset();
   vi.spyOn(window, 'confirm').mockReturnValue(true);
 });
 
@@ -302,8 +316,17 @@ describe('App', () => {
         {
           cpm: 30,
           blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
-          clips: [{ start: 0, length: 4, blockIds: ['bas'] }],
+          clips: [
+            {
+              start: 0,
+              length: 4,
+              offset: 0,
+              overrides: {},
+              blocks: [{ id: 'bas', offset: 0, overrides: {} }],
+            },
+          ],
           totalLength: 4,
+          mixer: { master: { gain: 1, extra: {} }, channels: {}, extra: {} },
         },
         { startCycle: 0 },
       ),
@@ -405,10 +428,23 @@ describe('App', () => {
           cpm: 30,
           blocks: [{ id: 'bas', name: 'Bas', code: 'note("c3")' }],
           clips: [
-            { start: 0, length: 6, blockIds: ['bas'] },
-            { start: 2, length: 4, blockIds: ['bas'] },
+            {
+              start: 0,
+              length: 6,
+              offset: 0,
+              overrides: {},
+              blocks: [{ id: 'bas', offset: 0, overrides: {} }],
+            },
+            {
+              start: 2,
+              length: 4,
+              offset: 0,
+              overrides: {},
+              blocks: [{ id: 'bas', offset: 0, overrides: {} }],
+            },
           ],
           totalLength: 6,
+          mixer: { master: { gain: 1, extra: {} }, channels: {}, extra: {} },
         },
         { startCycle: 0 },
       ),
@@ -466,7 +502,7 @@ describe('App', () => {
       ),
     );
     expect(await screen.findByText(/Gra:/)).toBeInTheDocument();
-    expect(screen.getByText('cykl 2 / 4')).toBeInTheDocument();
+    expect(screen.getByText('cykl 2.4 / 4')).toBeInTheDocument();
 
     const bass = screen.getByRole('button', { name: 'Klip Bass (start 0, długość 4)' });
     const lead = screen.getByRole('button', { name: 'Klip Lead (start 2, długość 2)' });
@@ -480,7 +516,7 @@ describe('App', () => {
     await waitFor(() => expect(engineMocks.seekTrack).toHaveBeenCalledWith(3));
 
     trackPosition = { cycle: 3.2, totalLength: 4 };
-    await waitFor(() => expect(screen.getByText('cykl 3 / 4')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('cykl 3.2 / 4')).toBeInTheDocument());
     expect(lead).toHaveAttribute('aria-current', 'true');
 
     trackPosition = { cycle: 0.5, totalLength: 4 };
@@ -545,17 +581,17 @@ describe('App', () => {
     const playButton = screen.getByRole('button', { name: '▶ Zagraj' });
     await user.clear(startInput);
     await user.type(startInput, '9');
-    expect(screen.getByText('Cykl startu musi być liczbą całkowitą z zakresu 0–3.')).toBeInTheDocument();
+    expect(screen.getByText('Cykl startu musi być liczbą z zakresu 0–3.999999.')).toBeInTheDocument();
     expect(playButton).toBeDisabled();
 
     await user.clear(startInput);
     await user.type(startInput, '-1');
-    expect(screen.getByText('Cykl startu musi być liczbą całkowitą z zakresu 0–3.')).toBeInTheDocument();
+    expect(screen.getByText('Cykl startu musi być liczbą z zakresu 0–3.999999.')).toBeInTheDocument();
     expect(playButton).toBeDisabled();
 
     await user.clear(startInput);
     await user.type(startInput, '2');
-    expect(screen.queryByText('Cykl startu musi być liczbą całkowitą z zakresu 0–3.')).not.toBeInTheDocument();
+    expect(screen.queryByText('Cykl startu musi być liczbą z zakresu 0–3.999999.')).not.toBeInTheDocument();
     expect(playButton).toBeEnabled();
     await user.click(playButton);
     await waitFor(() =>
@@ -685,7 +721,7 @@ describe('App', () => {
     const startInput = await screen.findByLabelText('Start / szukaj (cykl)');
     await user.clear(startInput);
     await user.type(startInput, '9');
-    expect(screen.getByText('Cykl startu musi być liczbą całkowitą z zakresu 0–3.')).toBeInTheDocument();
+    expect(screen.getByText('Cykl startu musi być liczbą z zakresu 0–3.999999.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '▶ Zagraj' })).toBeDisabled();
 
     const stopInput = screen.getByLabelText('Koniec sekcji 1 (cykle)');
@@ -755,12 +791,12 @@ describe('App', () => {
 
     fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 196 });
     await waitFor(() => expect(engineMocks.updateScrub).toHaveBeenCalledWith(2.4));
-    await waitFor(() => expect(screen.getByText('cykl 2 / 4')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('cykl 2.4 / 4')).toBeInTheDocument());
 
     fireEvent.pointerUp(canvas, { pointerId: 1, button: 0, clientX: 196 });
     expect(engineMocks.endScrub).toHaveBeenCalled();
     await waitFor(() =>
-      expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('2'),
+      expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('2.4'),
     );
     expect(engineMocks.seekTrack).not.toHaveBeenCalled();
     expect(screen.getByText('Nic nie gra')).toBeInTheDocument();
@@ -798,9 +834,9 @@ describe('App', () => {
     fireEvent.pointerUp(canvas, { pointerId: 2, button: 0, clientX: 236 });
 
     expect(engineMocks.endScrub).toHaveBeenCalled();
-    await waitFor(() => expect(engineMocks.seekTrack).toHaveBeenCalledWith(3));
+    await waitFor(() => expect(engineMocks.seekTrack).toHaveBeenCalledWith(3.4));
     await waitFor(() =>
-      expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('3'),
+      expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('3.4'),
     );
     expect(screen.getByText(/Gra:/)).toBeInTheDocument();
   });
@@ -832,8 +868,8 @@ describe('App', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
 
     expect(engineMocks.endScrub).toHaveBeenCalled();
-    await waitFor(() => expect(engineMocks.seekTrack).toHaveBeenCalledWith(1));
-    expect(engineMocks.seekTrack).not.toHaveBeenCalledWith(3);
+    await waitFor(() => expect(engineMocks.seekTrack).toHaveBeenCalledWith(1.4));
+    expect(engineMocks.seekTrack).not.toHaveBeenCalledWith(3.4);
     expect(screen.getByLabelText('Start / szukaj (cykl)')).toHaveValue('0');
     expect(engineMocks.stop).not.toHaveBeenCalled();
     expect(screen.getByText(/Gra:/)).toBeInTheDocument();
@@ -1016,4 +1052,108 @@ describe('App', () => {
     );
     expect(screen.getByText('Nic nie gra')).toBeInTheDocument();
   });
+  it('aktualizuje miks na żywo bez zatrzymywania i zapisuje overrides', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    await openWith(workspace, user);
+    await user.click(screen.getByRole('button', { name: 'Tracki' }));
+    await user.click(await screen.findByRole('button', { name: '▶ Zagraj' }));
+    await screen.findByText(/Gra:/);
+    engineMocks.stop.mockClear();
+    engineMocks.updateTrackMix.mockClear();
+
+    await user.click(screen.getByText('Mikser'));
+    const channel = screen.getByRole('region', { name: 'Kanał bas' });
+    fireEvent.change(within(channel).getByLabelText('Gain'), { target: { value: '0.5' } });
+    fireEvent.click(within(channel).getByRole('button', { name: 'Mute' }));
+
+    await waitFor(() => expect(engineMocks.updateTrackMix).toHaveBeenCalled());
+    expect(engineMocks.stop).not.toHaveBeenCalled();
+    expect(engineMocks.playTrack).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Gra:/)).toBeInTheDocument();
+
+    const clipOverrides = screen.getByRole('group', { name: 'Overrides klipu 1' });
+    fireEvent.change(within(clipOverrides).getByLabelText('Gain (mnożnik)'), {
+      target: { value: '0.8' },
+    });
+    const blockOffset = screen.getByLabelText('Offset bloku bas (cykle)');
+    fireEvent.change(blockOffset, { target: { value: '0.25' } });
+    await user.click(screen.getByRole('button', { name: 'Zapisz' }));
+
+    await waitFor(() => expect(workspace.getTrackFile('set-1')).toContain('offset: 0.25'));
+    const saved = workspace.getTrackFile('set-1')!;
+    expect(saved).toContain('mixer:');
+    expect(saved).toContain('mute: true');
+    expect(saved).toContain('overrides:');
+    expect(saved).toContain('gain: 0.8');
+  });
+
+  it('eksportuje WAV, pokazuje wynik i pobiera plik', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'set-1.track.yaml': trackSource(),
+    });
+    const left = Float32Array.from([0.1, -0.2, 0.3, 0]);
+    const right = Float32Array.from([0, 0.2, -0.1, 0]);
+    engineMocks.exportTrackAudio.mockResolvedValue({
+      ok: true,
+      rendered: {
+        buffer: {
+          length: 4,
+          numberOfChannels: 2,
+          sampleRate: 48000,
+          duration: 4 / 48000,
+          getChannelData: (channel: number) => (channel === 0 ? left : right),
+        },
+        sampleRate: 48000,
+        range: { fromCycle: 0, toCycle: 4 },
+        cps: 0.5,
+        sourceSeconds: 8,
+        tailSeconds: 0,
+        peak: 0.3,
+        normalizedGain: 1,
+        renderMs: 5,
+      },
+    });
+    const createObjectURL = vi.fn(() => 'blob:test');
+    const revokeObjectURL = vi.fn();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectURL });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      await openWith(workspace, user);
+      await user.click(screen.getByRole('button', { name: 'Tracki' }));
+      await screen.findByRole('region', { name: 'Timeline' });
+      await user.click(screen.getByText('Eksport audio (WAV)'));
+      await user.click(screen.getByRole('button', { name: 'Eksportuj WAV' }));
+
+      await waitFor(() => expect(engineMocks.exportTrackAudio).toHaveBeenCalled());
+      expect(engineMocks.exportTrackAudio).toHaveBeenCalledWith(
+        expect.objectContaining({ cpm: 30, totalLength: 4 }),
+        expect.objectContaining({
+          range: { fromCycle: 0, toCycle: 4 },
+          includeTail: true,
+          normalize: false,
+        }),
+      );
+      await waitFor(() =>
+        expect(screen.getByText(/Zapisano set-1-0-4\.wav/)).toBeInTheDocument(),
+      );
+      expect(createObjectURL).toHaveBeenCalled();
+      expect(revokeObjectURL).toHaveBeenCalled();
+      expect(clickSpy).toHaveBeenCalled();
+      expect(engineMocks.stop).toHaveBeenCalled();
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: originalCreate });
+      Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: originalRevoke });
+    }
+  });
+
 });

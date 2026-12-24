@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AudioEngine } from './audio/engine';
+import { encodeWav } from './audio/wav';
 import type { BufferRenderRange, BufferTransform } from './domain/bufferPlayback';
+import { roundCycle } from './domain/cycles';
+import { exportFileName } from './domain/export';
 import {
   createBlockTemplate,
   resolveBlockCpm,
@@ -12,12 +15,13 @@ import {
   buildTrackPlayback,
   createTrackTemplate,
   trackPlaybackSignature,
+  trackMixSignature,
   trackTimelineLength,
   uniqueTrackId,
   validateTrackForSave,
   type Track,
 } from './domain/track';
-import { clampScrubCycle, snapScrubCycle } from './domain/scrub';
+import { clampScrubCycle } from './domain/scrub';
 import {
   isFileSystemAccessSupported,
   loadRememberedWorkspace,
@@ -30,6 +34,7 @@ import { BlockList } from './ui/BlockList';
 import { Landing } from './ui/Landing';
 import { PlayerBar } from './ui/PlayerBar';
 import { TrackEditor } from './ui/TrackEditor';
+import type { ExportRequest, ExportUiResult } from './ui/ExportPanel';
 import { TrackList } from './ui/TrackList';
 import {
   buildDraftBlock,
@@ -104,6 +109,25 @@ function sortTracks(tracks: Track[]): Track[] {
   return [...tracks].sort((a, b) => a.name.localeCompare(b.name));
 }
 
+function triggerWavDownload(bytes: Uint8Array, fileName: string): void {
+  if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    throw new Error('Przeglądarka nie pozwala na pobranie pliku WAV.');
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], { type: 'audio/wav' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  if (typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(url);
+  }
+}
+
 function draftBelongsToPlayingTrack(
   playing: PlayingState | null,
   draft: TrackDraft | null,
@@ -147,6 +171,10 @@ export default function App() {
   const [playError, setPlayError] = useState<string | null>(null);
   const [bufferUi, setBufferUi] = useState<BufferPlaybackUiState>(() => createDefaultBufferState());
   const [bufferRendering, setBufferRendering] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<ExportUiResult | null>(null);
+  const exportRequestRef = useRef(0);
   const playRequestRef = useRef(0);
   const playSessionRef = useRef(0);
   const scrubRequestRef = useRef(0);
@@ -158,11 +186,20 @@ export default function App() {
   const trackDraft = trackEditor.draft;
   const trackDirty = isTrackDraftDirty(trackEditor);
   const getTrackPosition = useCallback(() => audioEngine.getTrackPosition(), []);
+
+  function cancelExportRequest(showMessage = false) {
+    exportRequestRef.current += 1;
+    audioEngine.cancelExport();
+    setExporting(false);
+    if (showMessage) {
+      setExportError('Eksport został anulowany.');
+    }
+  }
   const trackPlaybackSessionId =
     playing?.kind === 'track' && playing.track ? playing.track.sessionId : null;
   const trackCpm = trackDraft ? (parseTempoInput(trackDraft.cpmText) ?? 0) : 0;
   const trackTotalLength = trackDraft
-    ? Math.max(0, Math.floor(draftTimelineLength(trackDraft)))
+    ? Math.max(0, roundCycle(draftTimelineLength(trackDraft)))
     : 0;
   const bufferResolution = useMemo(
     () => resolveBufferUiRange(bufferUi, trackTotalLength, trackCpm),
@@ -302,6 +339,9 @@ export default function App() {
     setTrackEditor(createTrackEditorState(nextDraft, trackDraftSignature(nextDraft)));
     setBufferUi(createDefaultBufferState());
     setBufferRendering(false);
+    cancelExportRequest(false);
+    setExportError(null);
+    setExportResult(null);
     audioEngine.clearBufferCache();
     setTrackSaveError(null);
   }, []);
@@ -387,6 +427,9 @@ export default function App() {
     if ((dirty || trackDirty) && !window.confirm('Masz niezapisane zmiany. Zmiana folderu je porzuci. Kontynuować?')) {
       return;
     }
+    cancelExportRequest(false);
+    setExportError(null);
+    setExportResult(null);
     setWorkspaceError(null);
     setOpening(true);
     try {
@@ -558,6 +601,10 @@ export default function App() {
     if (scrubSessionRef.current) {
       handleScrubCancel();
     }
+    if (exporting) {
+      cancelExportRequest(false);
+      setExportResult(null);
+    }
     selectTrackInternal(track);
   }
 
@@ -574,6 +621,9 @@ export default function App() {
     setTrackEditor(createTrackEditorState(draftFromTrack(track, null), null));
     setBufferUi(createDefaultBufferState());
     setBufferRendering(false);
+    cancelExportRequest(false);
+    setExportError(null);
+    setExportResult(null);
     audioEngine.clearBufferCache();
     setTrackSaveError(null);
   }
@@ -582,20 +632,45 @@ export default function App() {
     if (scrubSessionRef.current) {
       handleStop();
     }
-    const nextSignature = trackPlaybackSignature(buildTrackFromDraft(nextDraft));
-    const playbackChanged =
-      trackDraft !== null &&
-      nextSignature !== trackPlaybackSignature(buildTrackFromDraft(trackDraft));
-    if (
+    if (exporting) {
+      cancelExportRequest(false);
+      setExportResult(null);
+    }
+    const previousTrack = trackDraft ? buildTrackFromDraft(trackDraft) : null;
+    const nextTrack = buildTrackFromDraft(nextDraft);
+    const previousArrangement =
+      previousTrack !== null ? trackPlaybackSignature(previousTrack) : null;
+    const nextArrangement = trackPlaybackSignature(nextTrack);
+    const arrangementChanged =
+      previousArrangement !== null && nextArrangement !== previousArrangement;
+    const mixChanged =
+      previousTrack !== null && trackMixSignature(previousTrack) !== trackMixSignature(nextTrack);
+    const belongsToPlaying =
       playing?.kind === 'track' &&
       playing.track !== undefined &&
       trackDraft !== null &&
-      draftBelongsToPlayingTrack(playing, trackDraft, trackEditor.identity) &&
-      nextSignature !== playing.track.planSignature
-    ) {
+      draftBelongsToPlayingTrack(playing, trackDraft, trackEditor.identity);
+
+    const bufferPendingOrActive =
+      bufferRendering || (belongsToPlaying && Boolean(playing?.track?.buffer));
+    if (bufferPendingOrActive && (arrangementChanged || mixChanged)) {
       handleStop();
+    } else if (belongsToPlaying && arrangementChanged) {
+      handleStop();
+    } else if (belongsToPlaying && mixChanged) {
+      const playback = buildTrackPlayback(nextTrack, blocks);
+      if (playback.ok) {
+        audioEngine.updateTrackMix(playback.plan);
+      } else {
+        handleStop();
+      }
+    } else if (!belongsToPlaying && mixChanged) {
+      const playback = buildTrackPlayback(nextTrack, blocks);
+      if (playback.ok) {
+        audioEngine.updateTrackMix(playback.plan);
+      }
     }
-    if (playbackChanged) {
+    if (arrangementChanged || mixChanged) {
       audioEngine.clearBufferCache();
     }
     setTrackEditor((current) => ({ ...current, draft: nextDraft }));
@@ -700,6 +775,10 @@ export default function App() {
     if (!window.confirm(`Usunąć track "${trackDraft.name}" (${id})? Plik zostanie usunięty z dysku.`)) {
       return;
     }
+    if (exporting) {
+      cancelExportRequest(false);
+      setExportResult(null);
+    }
     setTrackSaving(true);
     setTrackSaveError(null);
     try {
@@ -744,6 +823,10 @@ export default function App() {
     if (scrubSessionRef.current) {
       handleScrubCancel();
     }
+    if (exporting) {
+      cancelExportRequest(false);
+      setExportResult(null);
+    }
     const originalId = trackDraft.originalId;
     const fallback = originalId ? tracks.find((track) => track.id === originalId) : undefined;
     const nextTrack = fallback ?? (originalId === null ? sortTracks(tracks)[0] : undefined);
@@ -759,6 +842,9 @@ export default function App() {
   }
 
   async function playBlock(block: Block, source: PlaySource) {
+    if (exporting) {
+      cancelExportRequest(false);
+    }
     clearScrubState();
     const requestId = ++playRequestRef.current;
     setPlayError(null);
@@ -796,6 +882,9 @@ export default function App() {
     draftIdentity?: number,
     useBuffer = false,
   ) {
+    if (exporting) {
+      cancelExportRequest(false);
+    }
     clearScrubState();
     const requestId = ++playRequestRef.current;
     setPlayError(null);
@@ -881,6 +970,9 @@ export default function App() {
     if (playing?.kind !== 'track' || !playing.track) {
       return;
     }
+    if (exporting) {
+      cancelExportRequest(false);
+    }
     const requestId = ++playRequestRef.current;
     setPlayError(null);
     setPlayBusy(true);
@@ -914,16 +1006,19 @@ export default function App() {
     const track = buildTrackFromDraft(trackDraft);
     const playback = buildTrackPlayback(track, blocks);
     const totalLength = playback.ok ? playback.plan.totalLength : trackTimelineLength(track);
-    const safeTotal = Number.isFinite(totalLength) && totalLength > 0 ? Math.floor(totalLength) : 0;
+    const safeTotal = Number.isFinite(totalLength) && totalLength > 0 ? roundCycle(totalLength) : 0;
     if (safeTotal <= 0) {
       return;
+    }
+    if (exporting) {
+      cancelExportRequest(false);
     }
     const matching =
       editorTrackPlaying && playing?.kind === 'track' && playing.track !== undefined;
     const wasPlaying = matching && playback.ok;
     const position = wasPlaying ? audioEngine.getTrackPosition() : null;
     const resumeCycle = wasPlaying
-      ? snapScrubCycle(position?.cycle ?? playing?.track?.startCycle ?? 0, safeTotal)
+      ? roundCycle(clampScrubCycle(position?.cycle ?? playing?.track?.startCycle ?? 0, safeTotal))
       : null;
     playRequestRef.current += 1;
     setBufferRendering(false);
@@ -941,14 +1036,13 @@ export default function App() {
       resumeCycle,
     };
     scrubSessionRef.current = session;
-    const initial = clampScrubCycle(cycle, safeTotal);
-    const floor = Math.floor(initial);
-    scrubFloorRef.current = floor;
+    const initial = roundCycle(clampScrubCycle(cycle, safeTotal));
+    scrubFloorRef.current = initial;
     setScrub({
       identity,
       name: track.name.trim() || track.id.trim() || 'Nowy track',
       totalLength: safeTotal,
-      cycle: floor,
+      cycle: initial,
       preparing: playback.ok,
       wasPlaying,
     });
@@ -998,14 +1092,13 @@ export default function App() {
       return;
     }
     audioEngine.updateScrub(cycle);
-    const clamped = clampScrubCycle(cycle, session.totalLength);
-    const floor = Math.floor(clamped);
-    if (scrubFloorRef.current === floor) {
+    const clamped = roundCycle(clampScrubCycle(cycle, session.totalLength));
+    if (scrubFloorRef.current === clamped) {
       return;
     }
-    scrubFloorRef.current = floor;
+    scrubFloorRef.current = clamped;
     setScrub((current) =>
-      current && current.identity === session.identity ? { ...current, cycle: floor } : current,
+      current && current.identity === session.identity ? { ...current, cycle: clamped } : current,
     );
   }
 
@@ -1019,7 +1112,7 @@ export default function App() {
     if (!session) {
       return;
     }
-    const snapped = snapScrubCycle(cycle, session.totalLength);
+    const snapped = roundCycle(clampScrubCycle(cycle, session.totalLength));
     if (session.wasPlaying) {
       void resumeTrackPlayback(snapped);
     }
@@ -1063,9 +1156,75 @@ export default function App() {
     }
   }
 
+  async function handleExport(request: ExportRequest) {
+    if (!trackDraft) {
+      return;
+    }
+    const requestId = ++exportRequestRef.current;
+    setExporting(true);
+    setExportError(null);
+    setExportResult(null);
+    clearScrubState();
+    playRequestRef.current += 1;
+    audioEngine.stop();
+    setPlaying(null);
+    setPlayBusy(false);
+    setBufferRendering(false);
+    const track = buildTrackFromDraft(trackDraft);
+    const playback = buildTrackPlayback(track, blocks);
+    if (!playback.ok) {
+      setExporting(false);
+      setExportError(playback.errors.join(' '));
+      return;
+    }
+    const result = await audioEngine.exportTrackAudio(playback.plan, {
+      range: request.range,
+      includeTail: request.includeTail,
+      normalize: request.normalize,
+      isCancelled: () => exportRequestRef.current !== requestId,
+    });
+    if (exportRequestRef.current !== requestId) {
+      return;
+    }
+    setExporting(false);
+    if (!result.ok) {
+      setExportError(result.error);
+      return;
+    }
+    try {
+      const rendered = result.rendered;
+      const left = rendered.buffer.getChannelData(0);
+      const right = rendered.buffer.numberOfChannels > 1
+        ? rendered.buffer.getChannelData(1)
+        : left;
+      const encoded = encodeWav([left, right], {
+        sampleRate: rendered.sampleRate,
+        encoding: request.encoding,
+      });
+      const fileName = exportFileName(track.id, rendered.range);
+      triggerWavDownload(encoded.bytes, fileName);
+      setExportResult({
+        fileName,
+        peak: encoded.peak,
+        clipped: encoded.clipped,
+        normalizedGain: rendered.normalizedGain,
+        durationSeconds: rendered.sourceSeconds + rendered.tailSeconds,
+      });
+    } catch (error) {
+      setExportError(errorMessage(error));
+    }
+  }
+
+  function handleCancelExport() {
+    cancelExportRequest(true);
+  }
+
   function handleStop() {
     clearScrubState();
     playRequestRef.current += 1;
+    if (exporting) {
+      cancelExportRequest(false);
+    }
     audioEngine.stop();
     setPlaying(null);
     setPlayBusy(false);
@@ -1225,6 +1384,12 @@ export default function App() {
               onScrubMove={handleScrubMove}
               onScrubEnd={handleScrubEnd}
               onScrubCancel={handleScrubCancel}
+              sampleRate={audioEngine.getSampleRate()}
+              exporting={exporting}
+              exportError={exportError}
+              exportResult={exportResult}
+              onExport={(request) => void handleExport(request)}
+              onCancelExport={handleCancelExport}
             />
           ) : (
             <div className="content-placeholder">

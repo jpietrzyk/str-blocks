@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { Timeline } from './Timeline';
 import { assignTimelineLanes } from './timelineLayout';
+import { createDefaultMixer } from '../domain/mix';
 import type { TrackDraft } from './trackDraft';
 
 function stubCanvasRect(canvas: HTMLElement, left = 100) {
@@ -19,6 +20,10 @@ function stubCanvasRect(canvas: HTMLElement, left = 100) {
   });
 }
 
+function blockDraft(id: string) {
+  return { id, offsetText: '0', overrides: {}, extra: {} };
+}
+
 function draft(): TrackDraft {
   return {
     id: 'set',
@@ -26,10 +31,11 @@ function draft(): TrackDraft {
     cpmText: '30',
     originalId: 'set',
     extra: {},
+    mixer: createDefaultMixer(),
     sections: [
-      { name: 'Intro', startText: '0', lengthText: '4', blocks: ['drums'], extra: {} },
-      { name: 'Lead', startText: '2', lengthText: '2', blocks: ['lead'], extra: {} },
-      { name: 'Drop', startText: '4', lengthText: '8', blocks: ['drums'], extra: {} },
+      { name: 'Intro', startText: '0', lengthText: '4', offsetText: '0', overrides: {}, blocks: [blockDraft('drums')], extra: {} },
+      { name: 'Lead', startText: '2', lengthText: '2', offsetText: '0', overrides: {}, blocks: [blockDraft('lead')], extra: {} },
+      { name: 'Drop', startText: '4', lengthText: '8', offsetText: '0', overrides: {}, blocks: [blockDraft('drums')], extra: {} },
     ],
   };
 }
@@ -77,7 +83,7 @@ describe('Timeline', () => {
     const lead = screen.getByRole('button', { name: 'Klip Lead (start 2, długość 2)' });
     fireEvent.pointerDown(lead, { pointerId: 1, button: 0, clientX: 200 });
     fireEvent.pointerMove(lead, { pointerId: 1, clientX: 283 });
-    expect(onChangeClip).toHaveBeenLastCalledWith(1, 4, 2);
+    expect(onChangeClip).toHaveBeenLastCalledWith(1, 4.0625, 2);
     fireEvent.pointerMove(lead, { pointerId: 1, clientX: 0 });
     expect(onChangeClip).toHaveBeenLastCalledWith(1, 0, 2);
     fireEvent.pointerUp(lead, { pointerId: 1, clientX: 0 });
@@ -88,7 +94,7 @@ describe('Timeline', () => {
     fireEvent.pointerMove(lead, { pointerId: 2, clientX: 280 });
     expect(onChangeClip).toHaveBeenLastCalledWith(1, 2, 4);
     fireEvent.pointerMove(lead, { pointerId: 2, clientX: 0 });
-    expect(onChangeClip).toHaveBeenLastCalledWith(1, 2, 1);
+    expect(onChangeClip).toHaveBeenLastCalledWith(1, 2, 0.020833);
     fireEvent.pointerUp(lead, { pointerId: 2, clientX: 0 });
   });
 
@@ -135,7 +141,7 @@ describe('Timeline', () => {
 
     const playhead = container.querySelector('.timeline-playhead');
     expect(playhead).toHaveStyle({ left: '100px' });
-    expect(screen.getByText('Pozycja: cykl 2 / 12')).toBeInTheDocument();
+    expect(screen.getByText('Pozycja: cykl 2.5 / 12')).toBeInTheDocument();
 
     const intro = screen.getByRole('button', { name: 'Klip Intro (start 0, długość 4)' });
     const lead = screen.getByRole('button', { name: 'Klip Lead (start 2, długość 2)' });
@@ -219,11 +225,11 @@ describe('Timeline', () => {
     });
 
     fireEvent.click(canvas, { clientX: 185 });
-    expect(onSeek).toHaveBeenLastCalledWith(2);
+    expect(onSeek).toHaveBeenLastCalledWith(2.125);
     fireEvent.click(canvas, { clientX: 40 });
     expect(onSeek).toHaveBeenLastCalledWith(0);
     fireEvent.click(canvas, { clientX: 800 });
-    expect(onSeek).toHaveBeenLastCalledWith(11);
+    expect(onSeek).toHaveBeenLastCalledWith(11.999999);
 
     onSeek.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'Klip Lead (start 2, długość 2)' }));
@@ -254,7 +260,7 @@ describe('Timeline', () => {
     fireEvent.keyDown(ruler, { key: 'Home' });
     expect(onSeek).toHaveBeenLastCalledWith(0);
     fireEvent.keyDown(ruler, { key: 'End' });
-    expect(onSeek).toHaveBeenLastCalledWith(11);
+    expect(onSeek).toHaveBeenLastCalledWith(11.999999);
     expect(onSeekPreview).not.toHaveBeenCalled();
 
     onSeek.mockClear();

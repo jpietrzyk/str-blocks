@@ -24,7 +24,21 @@ import {
   selectScrubOnset,
 } from '../domain/scrub';
 import { cpmToCps } from '../domain/tempo';
-import { trackPlaybackPlanSignature, type TrackPlaybackPlan } from '../domain/track';
+import {
+  EXPORT_NORMALIZE_PEAK,
+  normalizeTrackPeak,
+  resolveExportPlan,
+  type ExportOptions,
+  type ExportRenderPlan,
+} from '../domain/export';
+import { isValidCycleNumber, roundCycle } from '../domain/cycles';
+import { resolveTrackMix } from '../domain/mix';
+import {
+  playbackClipBlocks,
+  trackPlaybackArrangementSignature,
+  trackPlaybackPlanSignature,
+  type TrackPlaybackPlan,
+} from '../domain/track';
 import { errorMessage } from '../utils/errors';
 import type {
   PatternClip,
@@ -35,8 +49,10 @@ import type {
   PreparedEffectTail,
   PreparedEventSlice,
   RenderedTimelineBuffer,
+  RenderedTrackExport,
   ScrubEvent,
   StrudelRuntime,
+  TrackMixSnapshot,
 } from './types';
 
 export type {
@@ -46,6 +62,14 @@ export type {
   StrudelRuntime,
 } from './types';
 
+export interface ExportAudioOptions extends ExportOptions {
+  isCancelled?: () => boolean;
+}
+
+export type ExportAudioResult =
+  | { ok: true; rendered: RenderedTrackExport }
+  | { ok: false; error: string };
+
 export interface AudioEngineDeps {
   loadStrudel?: () => Promise<StrudelRuntime>;
   now?: () => number;
@@ -53,9 +77,11 @@ export interface AudioEngineDeps {
 
 interface PreparedTrack {
   signature: string;
+  planSignature: string;
   clips: PatternClip[];
   totalLength: number;
   cpm: number;
+  mixSnapshot: TrackMixSnapshot;
   basePattern?: unknown;
 }
 
@@ -100,6 +126,7 @@ export class AudioEngine {
   private replReady = false;
   private lastEvalError: unknown = null;
   private playToken = 0;
+  private exportToken = 0;
   private nextScrubToken = 0;
   private operationQueue: Promise<void> = Promise.resolve();
   private preparedTrack: PreparedTrack | null = null;
@@ -129,6 +156,7 @@ export class AudioEngine {
   }
 
   play(code: string, options: PlayOptions = {}): Promise<PlayResult> {
+    this.exportToken += 1;
     this.endScrub();
     const trimmed = code.trim();
     if (!trimmed) {
@@ -140,11 +168,12 @@ export class AudioEngine {
   }
 
   playTrack(plan: TrackPlaybackPlan, options: PlayTrackOptions = {}): Promise<PlayResult> {
+    this.exportToken += 1;
     this.endScrub();
-    if (!plan.clips.some((clip) => clip.blockIds.length > 0)) {
+    if (!plan.clips.some((clip) => playbackClipBlocks(clip).length > 0)) {
       return Promise.resolve({ ok: false, error: 'Track nie zawiera żadnych bloków.' });
     }
-    const startCycle = options.startCycle ?? 0;
+    const startCycle = roundCycle(options.startCycle ?? 0);
     if (!isValidStartCycle(startCycle, plan.totalLength)) {
       return Promise.resolve({ ok: false, error: this.invalidStartMessage(plan.totalLength) });
     }
@@ -163,10 +192,13 @@ export class AudioEngine {
         return Promise.resolve({ ok: false, error: resolved.error });
       }
       const normalizedRange: BufferRenderRange = {
-        fromCycle: range.fromCycle,
-        toCycle: range.toCycle,
+        fromCycle: resolved.plan.range.fromCycle,
+        toCycle: resolved.plan.range.toCycle,
       };
-      if (startCycle < normalizedRange.fromCycle || startCycle >= normalizedRange.toCycle) {
+      if (
+        startCycle < normalizedRange.fromCycle - 1e-9 ||
+        startCycle >= normalizedRange.toCycle - 1e-9
+      ) {
         return Promise.resolve({
           ok: false,
           error: 'Cykl startowy musi należeć do wybranego wycinka bufora.',
@@ -182,6 +214,7 @@ export class AudioEngine {
   }
 
   seekTrack(cycle: number): Promise<PlayResult> {
+    this.exportToken += 1;
     this.endScrub();
     const session = this.trackSession;
     if (!session) {
@@ -193,15 +226,20 @@ export class AudioEngine {
         error: this.invalidStartMessage(session.prepared.totalLength),
       });
     }
+    const normalizedCycle = roundCycle(cycle);
     const token = ++this.playToken;
     if (session.mode === 'buffer' && session.buffer) {
+      const max = Math.max(
+        session.buffer.range.fromCycle,
+        roundCycle(session.buffer.range.toCycle - 1e-6),
+      );
       const clamped = Math.max(
         session.buffer.range.fromCycle,
-        Math.min(cycle, session.buffer.range.toCycle - 1),
+        Math.min(normalizedCycle, max),
       );
       return this.enqueue(() => this.performSeekBufferTrack(token, clamped));
     }
-    return this.enqueue(() => this.performSeekTrack(token, cycle));
+    return this.enqueue(() => this.performSeekTrack(token, normalizedCycle));
   }
 
   updateTrackTransform(transform: BufferTransform): void {
@@ -223,19 +261,82 @@ export class AudioEngine {
     this.bufferCacheBytes = 0;
   }
 
-  beginScrub(plan: TrackPlaybackPlan, cycle: number): Promise<PlayResult> {
-    if (!plan.clips.some((clip) => clip.blockIds.length > 0)) {
+  getSampleRate(): number {
+    try {
+      const sampleRate = this.strudel?.bufferSampleRate();
+      return typeof sampleRate === 'number' && Number.isFinite(sampleRate) && sampleRate > 0
+        ? sampleRate
+        : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  updateTrackMix(plan: TrackPlaybackPlan): { bufferInvalidated: boolean } {
+    const prepared = this.preparedTrack;
+    const signature = trackPlaybackArrangementSignature(plan);
+    if (!prepared || prepared.signature !== signature) {
+      return { bufferInvalidated: false };
+    }
+    const newPlanSignature = trackPlaybackPlanSignature(plan);
+    const changed = prepared.planSignature !== newPlanSignature;
+    this.applyTrackMix(this.strudel, plan, prepared);
+    if (!changed) {
+      return { bufferInvalidated: false };
+    }
+    const activeBuffer = this.trackSession?.mode === 'buffer';
+    const hadCache = this.bufferCache.size > 0;
+    if (hadCache) {
+      this.clearBufferCache();
+    }
+    if (activeBuffer) {
+      this.playToken += 1;
+      this.trackSession = null;
+      this.stopBufferVoice();
+    }
+    return { bufferInvalidated: activeBuffer || hadCache };
+  }
+
+  cancelExport(): void {
+    this.exportToken += 1;
+  }
+
+  exportTrackAudio(
+    plan: TrackPlaybackPlan,
+    options: ExportAudioOptions = { includeTail: false },
+  ): Promise<ExportAudioResult> {
+    if (!plan.clips.some((clip) => playbackClipBlocks(clip).length > 0)) {
       return Promise.resolve({ ok: false, error: 'Track nie zawiera żadnych bloków.' });
     }
-    if (!Number.isInteger(plan.totalLength) || plan.totalLength < 1) {
+    const range = options.range ?? { fromCycle: 0, toCycle: plan.totalLength };
+    const resolved = resolveExportPlan(range, plan.totalLength, cpmToCps(plan.cpm), options.includeTail);
+    if (!resolved.ok) {
+      return Promise.resolve({ ok: false, error: resolved.error });
+    }
+    const token = ++this.exportToken;
+    const cancelled = () => token !== this.exportToken || Boolean(options.isCancelled?.());
+    this.playToken += 1;
+    this.endScrub();
+    this.trackSession = null;
+    this.stopBufferVoice();
+    this.hush();
+    return this.enqueue(() => this.performExport(token, plan, resolved.plan, options, cancelled));
+  }
+
+  beginScrub(plan: TrackPlaybackPlan, cycle: number): Promise<PlayResult> {
+    this.exportToken += 1;
+    if (!plan.clips.some((clip) => playbackClipBlocks(clip).length > 0)) {
+      return Promise.resolve({ ok: false, error: 'Track nie zawiera żadnych bloków.' });
+    }
+    if (!isValidCycleNumber(plan.totalLength, { allowZero: false })) {
       return Promise.resolve({
         ok: false,
-        error: 'Długość timeline\u2019u musi być dodatnią liczbą całkowitą.',
+        error: 'Długość timeline\u2019u musi być dodatnią skończoną liczbą.',
       });
     }
     this.endScrub();
     this.playToken += 1;
-    const signature = trackPlaybackPlanSignature(plan);
+    const signature = trackPlaybackArrangementSignature(plan);
     if (this.trackSession && this.trackSession.prepared.signature !== signature) {
       this.trackSession = null;
     }
@@ -333,6 +434,7 @@ export class AudioEngine {
   }
 
   stop(): void {
+    this.exportToken += 1;
     this.playToken += 1;
     this.endScrub();
     this.trackSession = null;
@@ -380,6 +482,11 @@ export class AudioEngine {
     this.preparedTrack = null;
     this.stopBufferVoice();
     this.hush();
+    try {
+      strudel.setTrackMix({ masterGain: 1, occurrences: {} });
+    } catch {
+      void 0;
+    }
     this.resetOrbitEffects();
     try {
       if (options.cpm !== undefined) {
@@ -448,7 +555,7 @@ export class AudioEngine {
 
       const preparedResult = await this.ensurePrepared(
         plan,
-        trackPlaybackPlanSignature(plan),
+        trackPlaybackArrangementSignature(plan),
         () => token !== this.playToken,
       );
       if (!preparedResult.ok) {
@@ -462,6 +569,7 @@ export class AudioEngine {
       }
 
       const prepared = preparedResult.prepared;
+      this.applyTrackMix(strudel, plan, prepared);
       if (bufferConfig) {
         const rendered = await this.ensureRenderedBuffer(
           strudel,
@@ -562,6 +670,7 @@ export class AudioEngine {
     this.lastEvalError = null;
     this.hush();
     try {
+      strudel.setTrackMix(session.prepared.mixSnapshot);
       const catchUp = await this.prepareCatchUp(session.prepared, cycle, () => token !== this.playToken);
       if (token !== this.playToken) {
         return { ok: true };
@@ -654,7 +763,7 @@ export class AudioEngine {
   ): Promise<RenderedTimelineBuffer | null> {
     const cps = cpmToCps(prepared.cpm);
     const sampleRate = strudel.bufferSampleRate();
-    const key = bufferCacheKey(prepared.signature, prepared.cpm, range, sampleRate);
+    const key = bufferCacheKey(prepared.planSignature, prepared.cpm, range, sampleRate);
     const cached = this.bufferCache.get(key);
     if (cached) {
       cached.lastUsed = ++this.bufferCacheStamp;
@@ -666,6 +775,7 @@ export class AudioEngine {
         cps,
         fromCycle: range.fromCycle,
         toCycle: range.toCycle,
+        masterGain: prepared.mixSnapshot.masterGain,
         isCancelled,
       });
     } catch (error) {
@@ -735,6 +845,7 @@ export class AudioEngine {
       return { ok: false, error: preparedResult.error };
     }
     const prepared = preparedResult.prepared;
+    this.applyTrackMix(strudel, plan, prepared);
     try {
       this.basePatternFor(prepared, strudel);
     } catch (error) {
@@ -791,13 +902,26 @@ export class AudioEngine {
     const clips: PatternClip[] = plan.clips.map((clip) => ({
       start: clip.start,
       length: clip.length,
-      patterns: clip.blockIds.map((blockId) => patterns.get(blockId)),
+      offset: clip.offset ?? 0,
+      overrides: clip.overrides ?? {},
+      blocks: playbackClipBlocks(clip).map((block) => ({
+        id: block.id,
+        pattern: patterns.get(block.id),
+        offset: block.offset ?? 0,
+        overrides: block.overrides,
+      })),
     }));
+    const resolvedMix = resolveTrackMix(plan);
     const prepared: PreparedTrack = {
       signature,
+      planSignature: trackPlaybackPlanSignature(plan),
       clips,
       totalLength: plan.totalLength,
       cpm: plan.cpm,
+      mixSnapshot: {
+        masterGain: resolvedMix.masterGain,
+        occurrences: resolvedMix.occurrences,
+      },
     };
     this.preparedTrack = prepared;
     return { ok: true, prepared };
@@ -819,7 +943,7 @@ export class AudioEngine {
     cycle: number,
     isCancelled: () => boolean,
   ): Promise<PreparedEventSlice[]> {
-    if (!Number.isInteger(cycle) || cycle <= 0) {
+    if (!Number.isFinite(cycle) || cycle <= 0) {
       return [];
     }
     const strudel = this.strudel;
@@ -887,7 +1011,7 @@ export class AudioEngine {
     cycle: number,
     isCancelled: () => boolean,
   ): Promise<PreparedEffectTail[]> {
-    if (!Number.isInteger(cycle) || cycle <= 0) {
+    if (!Number.isFinite(cycle) || cycle <= 0) {
       return [];
     }
     const strudel = this.strudel;
@@ -1219,8 +1343,108 @@ export class AudioEngine {
     }
   }
 
+  private applyTrackMix(
+    strudel: StrudelRuntime | null,
+    plan: TrackPlaybackPlan,
+    prepared: PreparedTrack,
+  ): TrackMixSnapshot {
+    const resolved = resolveTrackMix(plan);
+    const snapshot: TrackMixSnapshot = {
+      masterGain: resolved.masterGain,
+      occurrences: resolved.occurrences,
+    };
+    prepared.mixSnapshot = snapshot;
+    prepared.planSignature = trackPlaybackPlanSignature(plan);
+    if (strudel) {
+      try {
+        strudel.setTrackMix(snapshot);
+      } catch (error) {
+        console.warn('Nie udało się zaktualizować miksu tracka', error);
+      }
+    }
+    return snapshot;
+  }
+
+  private async performExport(
+    token: number,
+    plan: TrackPlaybackPlan,
+    exportPlan: ExportRenderPlan,
+    options: ExportAudioOptions,
+    cancelled: () => boolean,
+  ): Promise<ExportAudioResult> {
+    if (cancelled()) {
+      return { ok: false, error: 'Eksport został anulowany.' };
+    }
+    try {
+      await this.preload();
+    } catch (error) {
+      return { ok: false, error: `Nie udało się uruchomić silnika Strudel: ${errorMessage(error)}` };
+    }
+    if (cancelled()) {
+      return { ok: false, error: 'Eksport został anulowany.' };
+    }
+    const strudel = this.strudel;
+    if (!strudel) {
+      return { ok: false, error: 'Silnik Strudel nie jest gotowy.' };
+    }
+    this.lastEvalError = null;
+    const preparedResult = await this.ensurePrepared(
+      plan,
+      trackPlaybackArrangementSignature(plan),
+      cancelled,
+    );
+    if (cancelled()) {
+      return { ok: false, error: 'Eksport został anulowany.' };
+    }
+    if (!preparedResult.ok) {
+      if (preparedResult.cancelled) {
+        return { ok: false, error: 'Eksport został anulowany.' };
+      }
+      return { ok: false, error: preparedResult.error };
+    }
+    const prepared = preparedResult.prepared;
+    this.applyTrackMix(strudel, plan, prepared);
+    let rendered: RenderedTrackExport | null;
+    try {
+      rendered = await strudel.renderTimelineExport(this.basePatternFor(prepared, strudel), {
+        cps: cpmToCps(plan.cpm),
+        fromCycle: exportPlan.range.fromCycle,
+        toCycle: exportPlan.range.toCycle,
+        includeTail: options.includeTail,
+        masterGain: prepared.mixSnapshot.masterGain,
+        isCancelled: cancelled,
+      });
+    } catch (error) {
+      console.warn('Nie udało się wyrenderować eksportu audio', error);
+      rendered = null;
+    }
+    if (token !== this.exportToken || cancelled()) {
+      return { ok: false, error: 'Eksport został anulowany.' };
+    }
+    if (!rendered) {
+      return { ok: false, error: 'Nie udało się wyrenderować eksportu audio.' };
+    }
+    let normalizedGain = 1;
+    if (options.normalize) {
+      const left = rendered.buffer.getChannelData(0);
+      const right = rendered.buffer.numberOfChannels > 1
+        ? rendered.buffer.getChannelData(1)
+        : left;
+      const normalized = normalizeTrackPeak([left, right], EXPORT_NORMALIZE_PEAK);
+      normalizedGain = normalized.scale;
+    }
+    if (token !== this.exportToken || cancelled()) {
+      return { ok: false, error: 'Eksport został anulowany.' };
+    }
+    return {
+      ok: true,
+      rendered: { ...rendered, normalizedGain },
+    };
+  }
+
   private invalidStartMessage(totalLength: number): string {
-    return `Cykl startowy musi być liczbą całkowitą z zakresu 0..${Math.max(totalLength - 1, 0)}.`;
+    const max = Math.max(0, roundCycle(totalLength - 1e-6));
+    return `Cykl startowy musi być liczbą z zakresu 0..${max}.`;
   }
 
   private hush(): void {

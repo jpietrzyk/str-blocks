@@ -65,6 +65,18 @@ import {
   sampleSliceSeconds,
 } from '../domain/retrigger';
 import { SCRUB_BUS_FADE_MS, SCRUB_LEAD_SECONDS } from '../domain/scrub';
+import { CYCLE_EPSILON, cycleTicks, isValidCycleNumber, roundCycle } from '../domain/cycles';
+import {
+  EXPORT_END_FADE_SECONDS,
+  EXPORT_FADE_OUT_SECONDS,
+  EXPORT_MAX_EVENTS,
+  EXPORT_SILENCE_THRESHOLD,
+  EXPORT_TAIL_KEEP_SECONDS,
+  measureTrackPeak,
+  resolveExportPlan,
+  trimTailSilence,
+} from '../domain/export';
+import { applyMixToValue, isNeutralMix } from '../domain/mix';
 import {
   BUFFER_RENDER_MAX_EVENTS,
   bufferCycleToSeconds,
@@ -81,21 +93,25 @@ import type {
   BufferPlaybackOptions,
   BufferRenderOptions,
   EffectTailRenderOptions,
+  ExportRenderOptions,
   PatternClip,
   PatternEvent,
   PreparedEffectTail,
   PreparedEventSlice,
   RenderedTimelineBuffer,
+  RenderedTrackExport,
   RetriggerOptions,
   ScrubEvent,
   StrudelInitOptions,
   StrudelRuntime,
+  TrackMixSnapshot,
 } from './types';
 
 let repl: StrudelRepl | null = null;
 let initDone: Promise<unknown> | null = null;
 let configured = false;
 let liveAudioContext: AudioContext | null = null;
+let trackMixSnapshot: TrackMixSnapshot | null = null;
 let activeEffectRender: Promise<void> | null = null;
 let bufferPlaybackVoice: BufferPlaybackVoice | null = null;
 let bufferPlaybackGeneration = 0;
@@ -192,6 +208,94 @@ async function evaluatePatternGlobal(code: string): Promise<unknown> {
   return pattern;
 }
 
+function cycleToFraction(value: number): ReturnType<typeof Fraction> {
+  const ticks = cycleTicks(value);
+  return ticks === 0 ? Fraction(0) : Fraction(ticks).div(1_000_000);
+}
+
+function normalizePatternClips(clips: PatternClip[]): Array<{
+  clipIndex: number;
+  start: number;
+  length: number;
+  offset: number;
+  blocks: Array<{ id: string; pattern: unknown; offset: number; overrides?: PatternClip['overrides'] }>;
+}> {
+  const normalized: Array<{
+    clipIndex: number;
+    start: number;
+    length: number;
+    offset: number;
+    blocks: Array<{ id: string; pattern: unknown; offset: number; overrides?: PatternClip['overrides'] }>;
+  }> = [];
+  clips.forEach((clip, clipIndex) => {
+    if (!(clip.length > 0) || !Number.isFinite(clip.start) || !Number.isFinite(clip.length) || clip.start < 0) {
+      return;
+    }
+    const blocks = clip.blocks
+      ? clip.blocks.map((block) => ({
+          id: block.id,
+          pattern: block.pattern,
+          offset: block.offset ?? 0,
+          overrides: block.overrides,
+        }))
+      : (clip.patterns ?? []).map((pattern, index) => ({
+          id: `legacy-${index}`,
+          pattern,
+          offset: 0,
+          overrides: undefined,
+        }));
+    normalized.push({
+      clipIndex,
+      start: roundCycle(clip.start),
+      length: roundCycle(clip.length),
+      offset: roundCycle(clip.offset ?? 0),
+      blocks,
+    });
+  });
+  return normalized;
+}
+
+function wrapPatternMix(pattern: unknown, occurrenceId: string): unknown {
+  const base = pattern as
+    | { query(state: QueryState): HapLike[]; _steps?: unknown }
+    | null
+    | undefined;
+  if (!base || typeof base.query !== 'function') {
+    return pattern;
+  }
+  return new Pattern((state: QueryState) => {
+    const haps = base.query(state);
+    const snapshot = trackMixSnapshot;
+    if (!snapshot) {
+      return haps;
+    }
+    const mix = snapshot.occurrences[occurrenceId];
+    if (!mix) {
+      return haps;
+    }
+    if (!mix.audible) {
+      return [];
+    }
+    if (isNeutralMix(mix)) {
+      return haps;
+    }
+    const out: HapLike[] = [];
+    for (const hap of haps) {
+      const value = readHapValue(hap);
+      if (!value) {
+        out.push(hap);
+        continue;
+      }
+      const nextValue = applyMixToValue(value, mix);
+      if (!nextValue) {
+        continue;
+      }
+      out.push(new Hap(hap.whole, hap.part, nextValue, hap.context));
+    }
+    return out;
+  }, base._steps);
+}
+
 function timelinePatternGlobal(
   clips: PatternClip[],
   totalLength: number,
@@ -199,24 +303,49 @@ function timelinePatternGlobal(
   catchUp?: PreparedEventSlice[],
   effectTails?: PreparedEffectTail[],
 ): unknown {
-  if (!Number.isInteger(totalLength) || totalLength < 1) {
-    throw new Error('Długość timeline\u2019u musi być dodatnią liczbą całkowitą.');
+  if (!isValidCycleNumber(totalLength, { allowZero: false })) {
+    throw new Error('Długość timeline\u2019u musi być dodatnią skończoną liczbą.');
   }
-  if (!Number.isInteger(startCycle) || startCycle < 0 || startCycle >= totalLength) {
-    throw new Error('Cykl startowy musi być liczbą całkowitą z zakresu 0..totalLength-1.');
+  const total = roundCycle(totalLength);
+  if (
+    !isValidCycleNumber(startCycle, { allowZero: true }) ||
+    roundCycle(startCycle) >= total - CYCLE_EPSILON
+  ) {
+    throw new Error('Cykl startowy musi być liczbą z zakresu 0..totalLength.');
   }
-  const normalized = clips.filter((clip) => clip.length > 0);
+  const normalized = normalizePatternClips(clips);
   if (normalized.length === 0) {
     return silence;
   }
+  const totalFraction = cycleToFraction(total);
   const parts = normalized.map((clip) => {
-    const clipPattern = clip.patterns.length === 0 ? silence : stack(...clip.patterns);
-    const start = Fraction(clip.start).div(totalLength);
-    const stop = Fraction(clip.start + clip.length).div(totalLength);
-    return pure(clipPattern).compress(start, stop);
+    let blockStack = silence;
+    if (clip.blocks.length > 0) {
+      const wrappedBlocks = clip.blocks.map((block) => {
+        let blockPattern = block.pattern;
+        if (Number.isFinite(block.offset) && block.offset > 0) {
+          const withOffset = blockPattern as { early?: (offset: unknown) => unknown } | null;
+          if (withOffset && typeof withOffset.early === 'function') {
+            blockPattern = withOffset.early(cycleToFraction(block.offset));
+          }
+        }
+        return wrapPatternMix(blockPattern, `${clip.clipIndex}:${block.id}`);
+      });
+      blockStack = stack(...wrappedBlocks);
+    }
+    if (clip.offset > 0) {
+      const withEarly = blockStack as unknown as { early?: (offset: unknown) => unknown };
+      if (typeof withEarly.early === 'function') {
+        blockStack = withEarly.early(cycleToFraction(clip.offset));
+      }
+    }
+    const start = cycleToFraction(clip.start).div(totalFraction);
+    const stop = cycleToFraction(clip.start + clip.length).div(totalFraction);
+    return pure(blockStack).compress(start, stop);
   });
-  const timeline = stack(...parts).slow(totalLength).restartJoin();
-  const shifted = startCycle === 0 ? timeline : timeline.early(startCycle);
+  const timeline = stack(...parts).slow(total).restartJoin();
+  const shifted =
+    startCycle === 0 ? timeline : timeline.early(cycleToFraction(startCycle));
 
   const overlays: Array<{
     order: number;
@@ -298,6 +427,43 @@ function timelinePatternGlobal(
 
 function playPatternGlobal(pattern: unknown): Promise<unknown> {
   return requireRepl().setPattern(pattern, true);
+}
+
+function getLiveMasterDestination(context: AudioContext): AudioNode {
+  try {
+    const controller = getSuperdoughAudioController() as unknown as {
+      output?: { destinationGain?: GainNode };
+    };
+    const destinationGain = controller?.output?.destinationGain;
+    if (destinationGain && destinationGain.gain && typeof destinationGain.connect === 'function') {
+      return destinationGain;
+    }
+  } catch {
+    void 0;
+  }
+  return context.destination;
+}
+
+function applyLiveMasterGain(gain: number): void {
+  if (!Number.isFinite(gain) || gain < 0) {
+    return;
+  }
+  try {
+    const controller = getSuperdoughAudioController() as unknown as {
+      output?: { destinationGain?: GainNode };
+    };
+    const destinationGain = controller?.output?.destinationGain;
+    if (destinationGain?.gain) {
+      destinationGain.gain.value = gain;
+    }
+  } catch {
+    void 0;
+  }
+}
+
+function setTrackMixGlobal(snapshot: TrackMixSnapshot | null): void {
+  trackMixSnapshot = snapshot;
+  applyLiveMasterGain(snapshot?.masterGain ?? 1);
 }
 
 interface QueryablePattern {
@@ -2009,19 +2175,29 @@ class BufferRenderController {
   }
 }
 
-async function buildBufferRenderEntries(
+async function buildOfflineRenderEntries(
   pattern: unknown,
   renderStartCycle: number,
   toCycle: number,
   cps: number,
+  maxEvents: number,
   isCancelled?: () => boolean,
-): Promise<BufferScheduleEntry[]> {
+  failOnLimit = false,
+): Promise<BufferScheduleEntry[] | null> {
   const events = queryEventsGlobal(pattern, renderStartCycle, toCycle, cps);
   const entries: BufferScheduleEntry[] = [];
   const spanSeconds = Math.max(0, (toCycle - renderStartCycle) / cps);
   for (const event of events) {
     if (isCancelled?.()) {
       return [];
+    }
+    if (entries.length >= maxEvents) {
+      if (failOnLimit) {
+        console.warn('Przekroczono limit liczby zdarzeń w renderze offline:', maxEvents);
+        return null;
+      }
+      console.warn('Ograniczono liczbę zdarzeń w renderze offline do ', maxEvents);
+      break;
     }
     if (
       !event ||
@@ -2044,7 +2220,7 @@ async function buildBufferRenderEntries(
           drySends: false,
         });
       } catch (error) {
-        console.warn('Nie udało się przygotować aktywnego zdarzenia do bufora', error);
+        console.warn('Nie udało się przygotować aktywnego zdarzenia do renderu offline', error);
         continue;
       }
       if (!slice || !(slice.holdCycles > 0)) {
@@ -2079,63 +2255,50 @@ async function buildBufferRenderEntries(
         cycle: event.at,
       });
     }
-    if (entries.length >= BUFFER_RENDER_MAX_EVENTS) {
-      console.warn('Ograniczono liczbę zdarzeń w buforze do ', BUFFER_RENDER_MAX_EVENTS);
-      break;
-    }
   }
   entries.sort((left, right) => left.timeSeconds - right.timeSeconds);
   return entries;
 }
 
-async function renderTimelineBufferGlobal(
+interface OfflineRenderRequest {
+  cps: number;
+  renderStartCycle: number;
+  toCycle: number;
+  offlineSeconds: number;
+  sampleRate: number;
+  maxEvents: number;
+  failOnEventLimit?: boolean;
+  isCancelled?: () => boolean;
+}
+
+async function renderOfflineTimelineRaw(
   pattern: unknown,
-  options: BufferRenderOptions,
-): Promise<RenderedTimelineBuffer | null> {
-  if (
-    typeof OfflineAudioContext === 'undefined' ||
-    !options ||
-    !Number.isFinite(options.cps) ||
-    options.cps <= 0 ||
-    !Number.isFinite(options.fromCycle) ||
-    !Number.isFinite(options.toCycle) ||
-    options.toCycle <= options.fromCycle ||
-    options.isCancelled?.()
-  ) {
-    return null;
-  }
-  const resolved = resolveBufferRenderPlan(
-    { fromCycle: options.fromCycle, toCycle: options.toCycle },
-    Math.max(1, Math.ceil(options.toCycle)),
-    options.cps,
-  );
-  if (!resolved.ok) {
-    console.warn('Nieprawidłowy zakres bufora:', resolved.error);
-    return null;
-  }
+  request: OfflineRenderRequest,
+): Promise<AudioBuffer | null> {
   const liveContext = getLiveAudioContext();
-  const sampleRate = liveContext?.sampleRate;
-  if (!(sampleRate > 0) || options.isCancelled?.()) {
+  if (!(request.sampleRate > 0) || request.isCancelled?.()) {
     return null;
   }
   await waitForEffectRender();
-  if (options.isCancelled?.()) {
+  if (request.isCancelled?.()) {
     return null;
   }
-  let entries: BufferScheduleEntry[];
+  let entries: BufferScheduleEntry[] | null;
   try {
-    entries = await buildBufferRenderEntries(
+    entries = await buildOfflineRenderEntries(
       pattern,
-      resolved.renderStartCycle,
-      options.toCycle,
-      options.cps,
-      options.isCancelled,
+      request.renderStartCycle,
+      request.toCycle,
+      request.cps,
+      request.maxEvents,
+      request.isCancelled,
+      request.failOnEventLimit,
     );
   } catch (error) {
-    console.warn('Nie udało się przygotować zdarzeń do bufora', error);
+    console.warn('Nie udało się przygotować zdarzeń do renderu offline', error);
     return null;
   }
-  if (options.isCancelled?.()) {
+  if (!entries || request.isCancelled?.()) {
     return null;
   }
   let release: () => void = () => undefined;
@@ -2143,17 +2306,15 @@ async function renderTimelineBufferGlobal(
     release = resolve;
   });
   activeEffectRender = gate;
-  const startedAt = Date.now();
   try {
-    if (options.isCancelled?.()) {
+    if (request.isCancelled?.()) {
       return null;
     }
-    const plan = resolved.plan;
-    const frames = Math.ceil(plan.offlineSeconds * sampleRate);
+    const frames = Math.ceil(request.offlineSeconds * request.sampleRate);
     if (!(frames > 0)) {
       return null;
     }
-    const offline = new OfflineAudioContext(2, frames, sampleRate);
+    const offline = new OfflineAudioContext(2, frames, request.sampleRate);
     const offlineLike = offline as OfflineContextLike;
     try {
       Object.defineProperty(offline, 'close', {
@@ -2183,29 +2344,29 @@ async function renderTimelineBufferGlobal(
       controller = new BufferRenderController(offlineLike);
       setSuperdoughAudioController(controller as unknown as AudioControllerLike);
       for (const entry of entries) {
-        if (options.isCancelled?.()) {
+        if (request.isCancelled?.()) {
           return null;
         }
         await superdough(
           entry.value,
           entry.timeSeconds,
           entry.durationSeconds,
-          options.cps,
+          request.cps,
           entry.cycle,
         );
         for (const orbit of Object.values(controller.nodes)) {
           if (orbit.reverbNode) {
-            const ready = await orbit.waitForReverb(options.isCancelled);
+            const ready = await orbit.waitForReverb(request.isCancelled);
             if (!ready) {
-              if (options.isCancelled?.()) {
+              if (request.isCancelled?.()) {
                 return null;
               }
-              throw new Error('Pogłos nie zdążył zostać wygenerowany przed renderem bufora.');
+              throw new Error('Pogłos nie zdążył zostać wygenerowany przed renderem offline.');
             }
           }
         }
       }
-      if (options.isCancelled?.()) {
+      if (request.isCancelled?.()) {
         return null;
       }
       rendered = await offline.startRendering();
@@ -2215,13 +2376,13 @@ async function renderTimelineBufferGlobal(
         try {
           setAudioContext(liveContext);
         } catch (error) {
-          console.warn('Nie udało się przywrócić kontekstu audio po renderze bufora', error);
+          console.warn('Nie udało się przywrócić kontekstu audio po renderze offline', error);
         }
       }
       try {
         setSuperdoughAudioController(savedController);
       } catch (error) {
-        console.warn('Nie udało się przywrócić kontrolera audio po renderze bufora', error);
+        console.warn('Nie udało się przywrócić kontrolera audio po renderze offline', error);
       }
       if (patchedClose) {
         try {
@@ -2240,7 +2401,84 @@ async function renderTimelineBufferGlobal(
         }
       }
     }
-    if (options.isCancelled?.()) {
+    if (request.isCancelled?.()) {
+      return null;
+    }
+    return rendered;
+  } finally {
+    release();
+    if (activeEffectRender === gate) {
+      activeEffectRender = null;
+    }
+  }
+}
+
+function scaleChannels(channels: Float32Array[], gain: number): void {
+  if (!Number.isFinite(gain) || gain === 1) {
+    return;
+  }
+  for (const channel of channels) {
+    for (let index = 0; index < channel.length; index += 1) {
+      channel[index] *= gain;
+    }
+  }
+}
+
+function applyFadeOut(channel: Float32Array, frames: number): void {
+  const count = Math.min(channel.length, Math.max(0, Math.round(frames)));
+  if (!(count > 0)) {
+    return;
+  }
+  for (let index = 0; index < count; index += 1) {
+    const position = count - 1 - index;
+    const gain = count <= 1 ? 0 : position / (count - 1);
+    channel[channel.length - count + index] *= gain;
+  }
+}
+
+async function renderTimelineBufferGlobal(
+  pattern: unknown,
+  options: BufferRenderOptions,
+): Promise<RenderedTimelineBuffer | null> {
+  if (
+    typeof OfflineAudioContext === 'undefined' ||
+    !options ||
+    !Number.isFinite(options.cps) ||
+    options.cps <= 0 ||
+    !Number.isFinite(options.fromCycle) ||
+    !Number.isFinite(options.toCycle) ||
+    options.toCycle <= options.fromCycle ||
+    options.isCancelled?.()
+  ) {
+    return null;
+  }
+  const resolved = resolveBufferRenderPlan(
+    { fromCycle: options.fromCycle, toCycle: options.toCycle },
+    options.toCycle,
+    options.cps,
+  );
+  if (!resolved.ok) {
+    console.warn('Nieprawidłowy zakres bufora:', resolved.error);
+    return null;
+  }
+  const liveContext = getLiveAudioContext();
+  const sampleRate = liveContext?.sampleRate;
+  if (!(sampleRate > 0) || options.isCancelled?.()) {
+    return null;
+  }
+  const startedAt = Date.now();
+  try {
+    const plan = resolved.plan;
+    const rendered = await renderOfflineTimelineRaw(pattern, {
+      cps: options.cps,
+      renderStartCycle: resolved.renderStartCycle,
+      toCycle: options.toCycle,
+      offlineSeconds: plan.offlineSeconds,
+      sampleRate,
+      maxEvents: BUFFER_RENDER_MAX_EVENTS,
+      isCancelled: options.isCancelled,
+    });
+    if (!rendered || options.isCancelled?.()) {
       return null;
     }
     const renderedSampleRate = rendered.sampleRate || sampleRate;
@@ -2262,12 +2500,17 @@ async function renderTimelineBufferGlobal(
     const loopRight = new Float32Array(sourceFramesClamped);
     loopLeft.set(renderedLeft.subarray(prerollFrames, prerollFrames + sourceFramesClamped));
     loopRight.set(renderedRight.subarray(prerollFrames, prerollFrames + sourceFramesClamped));
+    const masterGain = Number.isFinite(options.masterGain) && (options.masterGain ?? 0) >= 0
+      ? options.masterGain ?? 1
+      : 1;
+    scaleChannels([loopLeft, loopRight], masterGain);
     if (tailFrames > 0) {
       const tailLeft = new Float32Array(tailFrames);
       const tailRight = new Float32Array(tailFrames);
       const tailStart = prerollFrames + sourceFramesClamped;
       tailLeft.set(renderedLeft.subarray(tailStart, tailStart + tailFrames));
       tailRight.set(renderedRight.subarray(tailStart, tailStart + tailFrames));
+      scaleChannels([tailLeft, tailRight], masterGain);
       const fadeOutFrames = Math.min(tailFrames, Math.round(0.05 * renderedSampleRate));
       foldTailIntoLoop([loopLeft, loopRight], [tailLeft, tailRight], sourceFramesClamped, fadeOutFrames);
     }
@@ -2287,11 +2530,146 @@ async function renderTimelineBufferGlobal(
   } catch (error) {
     console.warn('Nie udało się wyrenderować bufora timeline', error);
     return null;
-  } finally {
-    release();
-    if (activeEffectRender === gate) {
-      activeEffectRender = null;
+  }
+}
+
+async function renderTimelineExportGlobal(
+  pattern: unknown,
+  options: ExportRenderOptions,
+): Promise<RenderedTrackExport | null> {
+  if (
+    typeof OfflineAudioContext === 'undefined' ||
+    !options ||
+    !Number.isFinite(options.cps) ||
+    options.cps <= 0 ||
+    !Number.isFinite(options.fromCycle) ||
+    !Number.isFinite(options.toCycle) ||
+    options.toCycle <= options.fromCycle ||
+    options.isCancelled?.()
+  ) {
+    return null;
+  }
+  const resolved = resolveExportPlan(
+    { fromCycle: options.fromCycle, toCycle: options.toCycle },
+    options.toCycle,
+    options.cps,
+    options.includeTail,
+  );
+  if (!resolved.ok) {
+    console.warn('Nieprawidłowy plan eksportu:', resolved.error);
+    return null;
+  }
+  const plan = resolved.plan;
+  const liveContext = getLiveAudioContext();
+  const sampleRate = liveContext?.sampleRate;
+  if (!(sampleRate > 0) || options.isCancelled?.()) {
+    return null;
+  }
+  const startedAt = Date.now();
+  try {
+    const rendered = await renderOfflineTimelineRaw(pattern, {
+      cps: options.cps,
+      renderStartCycle: resolved.plan.renderStartCycle,
+      toCycle: options.toCycle,
+      offlineSeconds: plan.offlineSeconds,
+      sampleRate,
+      maxEvents: EXPORT_MAX_EVENTS,
+      failOnEventLimit: true,
+      isCancelled: options.isCancelled,
+    });
+    if (!rendered || options.isCancelled?.()) {
+      return null;
     }
+    const renderedSampleRate = rendered.sampleRate || sampleRate;
+    const prerollFrames = Math.round(plan.prerollSeconds * renderedSampleRate);
+    const sourceFrames = Math.round(plan.sourceSeconds * renderedSampleRate);
+    if (!(sourceFrames > 0) || prerollFrames >= rendered.length) {
+      return null;
+    }
+    const availableFrames = Math.max(0, rendered.length - prerollFrames);
+    const sourceFramesClamped = Math.min(sourceFrames, availableFrames);
+    const renderedLeft = rendered.getChannelData(0);
+    const renderedRight =
+      rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : renderedLeft;
+    const sourceLeft = new Float32Array(sourceFramesClamped);
+    const sourceRight = new Float32Array(sourceFramesClamped);
+    sourceLeft.set(renderedLeft.subarray(prerollFrames, prerollFrames + sourceFramesClamped));
+    sourceRight.set(renderedRight.subarray(prerollFrames, prerollFrames + sourceFramesClamped));
+    const maxTailFrames = plan.tailSeconds > 0
+      ? Math.min(
+          Math.max(0, availableFrames - sourceFramesClamped),
+          Math.round(plan.tailSeconds * renderedSampleRate),
+        )
+      : 0;
+    let tailLeft = new Float32Array(maxTailFrames);
+    let tailRight = new Float32Array(maxTailFrames);
+    if (maxTailFrames > 0) {
+      const tailStart = prerollFrames + sourceFramesClamped;
+      tailLeft.set(renderedLeft.subarray(tailStart, tailStart + maxTailFrames));
+      tailRight.set(renderedRight.subarray(tailStart, tailStart + maxTailFrames));
+    }
+    const masterGain = Number.isFinite(options.masterGain) && options.masterGain >= 0
+      ? options.masterGain
+      : 1;
+    scaleChannels([sourceLeft, sourceRight, tailLeft, tailRight], masterGain);
+    let actualTailFrames = 0;
+    if (options.includeTail && maxTailFrames > 0) {
+      const fadeFrames = Math.min(
+        maxTailFrames,
+        Math.round(EXPORT_FADE_OUT_SECONDS * renderedSampleRate),
+      );
+      applyFadeOut(tailLeft, fadeFrames);
+      applyFadeOut(tailRight, fadeFrames);
+      const audible = trimTailSilence(
+        [tailLeft.subarray(0, maxTailFrames), tailRight.subarray(0, maxTailFrames)],
+        EXPORT_SILENCE_THRESHOLD,
+      );
+      if (audible > 0) {
+        const keep = Math.round(EXPORT_TAIL_KEEP_SECONDS * renderedSampleRate);
+        actualTailFrames = Math.min(maxTailFrames, Math.min(maxTailFrames, audible + keep));
+        tailLeft = tailLeft.subarray(0, actualTailFrames);
+        tailRight = tailRight.subarray(0, actualTailFrames);
+      } else {
+        tailLeft = new Float32Array(0);
+        tailRight = new Float32Array(0);
+      }
+    } else {
+      tailLeft = new Float32Array(0);
+      tailRight = new Float32Array(0);
+      const endFade = Math.min(
+        sourceFramesClamped,
+        Math.round(EXPORT_END_FADE_SECONDS * renderedSampleRate),
+      );
+      applyFadeOut(sourceLeft, endFade);
+      applyFadeOut(sourceRight, endFade);
+    }
+    const totalFrames = sourceFramesClamped + actualTailFrames;
+    const allLeft = new Float32Array(totalFrames);
+    const allRight = new Float32Array(totalFrames);
+    allLeft.set(sourceLeft, 0);
+    allRight.set(sourceRight, 0);
+    if (actualTailFrames > 0) {
+      allLeft.set(tailLeft, sourceFramesClamped);
+      allRight.set(tailRight, sourceFramesClamped);
+    }
+    const peak = measureTrackPeak([allLeft, allRight]);
+    const buffer = liveContext.createBuffer(2, totalFrames, renderedSampleRate);
+    buffer.copyToChannel(allLeft, 0);
+    buffer.copyToChannel(allRight, 1);
+    return {
+      buffer,
+      sampleRate: renderedSampleRate,
+      range: plan.range,
+      cps: options.cps,
+      sourceSeconds: sourceFramesClamped / renderedSampleRate,
+      tailSeconds: actualTailFrames / renderedSampleRate,
+      peak,
+      normalizedGain: 1,
+      renderMs: Date.now() - startedAt,
+    };
+  } catch (error) {
+    console.warn('Nie udało się wyrenderować eksportu timeline', error);
+    return null;
   }
 }
 
@@ -2557,7 +2935,7 @@ function createScrubVoice(): ScrubVoice | null {
       channelCountMode: 'explicit',
     });
     orbit.output.connect(gain);
-    gain.connect(context.destination);
+    gain.connect(getLiveMasterDestination(context));
     return { orbitNumber, orbit, gain, context, controller };
   } catch (error) {
     console.warn('Nie udało się utworzyć głosu scrubu', error);
@@ -2747,6 +3125,7 @@ export const strudelRuntime: StrudelRuntime = {
   timelinePattern: (clips, totalLength, startCycle = 0, catchUp, effectTails) =>
     timelinePatternGlobal(clips, totalLength, startCycle, catchUp, effectTails),
   playPattern: (pattern) => playPatternGlobal(pattern),
+  setTrackMix: (snapshot) => setTrackMixGlobal(snapshot),
   currentCycle: () => currentCycleGlobal(),
   hush: () => hushGlobal(),
   queryScrubEvents: (pattern, fromCycle, toCycle, cps) =>
@@ -2759,6 +3138,7 @@ export const strudelRuntime: StrudelRuntime = {
   resetOrbitEffects: (profiles) => resetOrbitEffectsGlobal(profiles),
   stopEffectTails: () => stopEffectTailsGlobal(),
   renderTimelineBuffer: (pattern, options) => renderTimelineBufferGlobal(pattern, options),
+  renderTimelineExport: (pattern, options) => renderTimelineExportGlobal(pattern, options),
   startBufferPlayback: (buffer, options) => startBufferPlaybackGlobal(buffer, options),
   updateBufferPlayback: (transform) => updateBufferPlaybackGlobal(transform),
   seekBufferPlayback: (cycle) => seekBufferPlaybackGlobal(cycle),

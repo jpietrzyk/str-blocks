@@ -1,3 +1,4 @@
+import { isValidCycleNumber, TRACK_GRID_FINE_STEP } from '../domain/cycles';
 import type { TrackSectionDraft } from './trackDraft';
 import { parseLengthInput, parseStartInput } from './trackDraft';
 
@@ -18,8 +19,11 @@ export function assignTimelineLanes(sections: TrackSectionDraft[]): TimelineClip
   const clips: TimelineClip[] = sections.map((section, index) => {
     const rawStart = parseStartInput(section.startText);
     const rawLength = parseLengthInput(section.lengthText);
-    const validStart = rawStart !== undefined && Number.isInteger(rawStart) && rawStart >= 0;
-    const validLength = rawLength !== undefined && Number.isInteger(rawLength) && rawLength >= 1;
+    const validStart = rawStart !== undefined && isValidCycleNumber(rawStart, { allowZero: true });
+    const validLength =
+      rawLength !== undefined &&
+      isValidCycleNumber(rawLength, { allowZero: false }) &&
+      rawLength >= TRACK_GRID_FINE_STEP - 1e-9;
     const start = rawStart !== undefined && Number.isFinite(rawStart) && rawStart > 0 ? rawStart : 0;
     const length = rawLength !== undefined && Number.isFinite(rawLength) && rawLength > 0 ? rawLength : 0;
     return { index, section, start, length, lane: 0, invalid: !validStart || !validLength };

@@ -2,9 +2,13 @@ import { useMemo, useState } from 'react';
 import type { Block } from '../domain/block';
 import type { BufferRenderRange } from '../domain/bufferPlayback';
 import { clampStartCycle, type PlaybackPosition } from '../domain/playback';
-import { snapScrubCycle } from '../domain/scrub';
+import { clampScrubCycle } from '../domain/scrub';
+import { maxStartCycle as getMaxStartCycle, roundCycle } from '../domain/cycles';
 import { validateTrackForSave } from '../domain/track';
 import { BufferPanel } from './BufferPanel';
+import { ExportPanel, type ExportRequest, type ExportUiResult } from './ExportPanel';
+import { MixerPanel } from './MixerPanel';
+import { OverridesEditor } from './MixControls';
 import { Timeline } from './Timeline';
 import { clampCycleToBuffer, type BufferPlaybackUiState } from './bufferUi';
 import type { TrackDraft, TrackSectionDraft } from './trackDraft';
@@ -15,29 +19,22 @@ import {
   draftTimelineLength,
   duplicateSection,
   parseLengthInput,
+  parseStartInput,
   removeSection,
   sectionLength,
   sectionStart,
   toggleSectionBlock,
   updateSection,
+  updateSectionBlock,
   updateTrackId,
   updateTrackName,
 } from './trackDraft';
-
-function parseStartCycleText(text: string): number | undefined {
-  const trimmed = text.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    return undefined;
-  }
-  const value = Number(trimmed);
-  return Number.isSafeInteger(value) ? value : undefined;
-}
 
 function startCycleError(totalLength: number): string {
   if (totalLength <= 0) {
     return 'Track nie ma jeszcze żadnych cykli.';
   }
-  return `Cykl startu musi być liczbą całkowitą z zakresu 0–${totalLength - 1}.`;
+  return `Cykl startu musi być liczbą z zakresu 0–${getMaxStartCycle(totalLength)}.`;
 }
 
 interface StartTargetState {
@@ -58,13 +55,13 @@ function normalizeStartTarget(
       ? { ...state, identity, totalLength: 0, text: '0', cycle: 0, error: null }
       : state;
   if (next.totalLength !== totalLength) {
-    const max = Math.max(totalLength - 1, 0);
+    const max = getMaxStartCycle(totalLength);
     if (totalLength <= 0) {
       next = { ...next, identity, totalLength, text: '0', cycle: 0, error: null };
     } else if (next.cycle > max) {
       next = { ...next, identity, totalLength, text: String(max), cycle: max, error: null };
     } else {
-      const parsed = parseStartCycleText(next.text);
+      const parsed = parseStartInput(next.text);
       if (parsed === undefined) {
         next = {
           ...next,
@@ -82,6 +79,11 @@ function normalizeStartTarget(
     next = { ...next, identity };
   }
   return next;
+}
+
+function parseTrackCpm(draft: TrackDraft): number {
+  const parsed = Number(draft.cpmText.trim().replace(',', '.'));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 interface TrackEditorProps {
@@ -111,6 +113,12 @@ interface TrackEditorProps {
   onScrubMove: (cycle: number) => void;
   onScrubEnd: (cycle: number) => void;
   onScrubCancel: () => void;
+  sampleRate: number;
+  exporting: boolean;
+  exportError: string | null;
+  exportResult: ExportUiResult | null;
+  onExport: (request: ExportRequest) => void;
+  onCancelExport: () => void;
 }
 
 export function TrackEditor({
@@ -140,6 +148,12 @@ export function TrackEditor({
   onScrubMove,
   onScrubEnd,
   onScrubCancel,
+  sampleRate,
+  exporting,
+  exportError,
+  exportResult,
+  onExport,
+  onCancelExport,
 }: TrackEditorProps) {
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [startTarget, setStartTarget] = useState<StartTargetState>({
@@ -151,11 +165,16 @@ export function TrackEditor({
   });
   const blockIds = new Set(blocks.map((block) => block.id));
   const missingBlocks = [
-    ...new Set(draft.sections.flatMap((section) => section.blocks).filter((id) => !blockIds.has(id))),
+    ...new Set(
+      draft.sections
+        .flatMap((section) => section.blocks)
+        .map((block) => block.id)
+        .filter((id) => !blockIds.has(id)),
+    ),
   ];
   const totalLength = draftTimelineLength(draft);
-  const cycleTotal = Number.isFinite(totalLength) && totalLength > 0 ? Math.floor(totalLength) : 0;
-  const maxStartCycle = Math.max(cycleTotal - 1, 0);
+  const cycleTotal = Number.isFinite(totalLength) && totalLength > 0 ? totalLength : 0;
+  const maxStartCycle = getMaxStartCycle(cycleTotal);
   const currentStart = normalizeStartTarget(startTarget, identity, cycleTotal);
   const bufferedStartCycle = bufferRange
     ? clampCycleToBuffer(currentStart.cycle, bufferRange)
@@ -172,7 +191,7 @@ export function TrackEditor({
   );
   const minStartCycle = bufferRange?.fromCycle ?? 0;
   const maxBufferedStartCycle = bufferRange
-    ? Math.max(bufferRange.fromCycle, bufferRange.toCycle - 1)
+    ? Math.max(bufferRange.fromCycle, getMaxStartCycle(bufferRange.toCycle))
     : maxStartCycle;
 
   function updateStartTarget(patch: Partial<Pick<StartTargetState, 'text' | 'cycle' | 'error'>>) {
@@ -189,9 +208,9 @@ export function TrackEditor({
       return startCycleError(cycleTotal);
     }
     if (bufferRange) {
-      return `Cykl startu musi należeć do zakresu bufora ${bufferRange.fromCycle}–${
-        bufferRange.toCycle - 1
-      }.`;
+      return `Cykl startu musi należeć do zakresu bufora ${bufferRange.fromCycle}–${getMaxStartCycle(
+        bufferRange.toCycle,
+      )}.`;
     }
     return startCycleError(cycleTotal);
   }
@@ -202,7 +221,7 @@ export function TrackEditor({
   }
 
   function handleStartTextChange(text: string) {
-    const parsed = parseStartCycleText(text);
+    const parsed = parseStartInput(text);
     if (
       cycleTotal <= 0 ||
       parsed === undefined ||
@@ -225,7 +244,7 @@ export function TrackEditor({
   }
 
   function handleCommitSeek() {
-    const parsed = parseStartCycleText(startText);
+    const parsed = parseStartInput(startText);
     if (
       cycleTotal <= 0 ||
       parsed === undefined ||
@@ -306,7 +325,7 @@ export function TrackEditor({
             <span>Start / szukaj (cykl)</span>
             <input
               type="text"
-              inputMode="numeric"
+              inputMode="decimal"
               value={startText}
               aria-invalid={startError ? true : undefined}
               onChange={(event) => handleStartTextChange(event.target.value)}
@@ -427,7 +446,7 @@ export function TrackEditor({
         onScrubStart={onScrubStart}
         onScrubMove={onScrubMove}
         onScrubEnd={(cycle) => {
-          commitStartCycle(snapScrubCycle(cycle, cycleTotal), false);
+          commitStartCycle(roundCycle(clampScrubCycle(cycle, cycleTotal)), false);
           onScrubEnd(cycle);
         }}
         onScrubCancel={onScrubCancel}
@@ -439,6 +458,19 @@ export function TrackEditor({
         totalLength={cycleTotal}
         error={bufferError}
         onChange={onBufferChange}
+      />
+
+      <MixerPanel draft={draft} blocks={blocks} onChange={onChange} />
+
+      <ExportPanel
+        totalLength={cycleTotal}
+        cpm={parseTrackCpm(draft)}
+        sampleRate={sampleRate}
+        exporting={exporting}
+        error={exportError}
+        result={exportResult}
+        onExport={onExport}
+        onCancel={onCancelExport}
       />
 
       {validationErrors.length > 0 && (
@@ -523,6 +555,17 @@ export function TrackEditor({
                       />
                     </label>
                     <label className="field">
+                      <span>Offset fazy sekcji {index + 1} (cykle)</span>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={section.offsetText}
+                        onChange={(event) =>
+                          onChange(updateSection(draft, index, { offsetText: event.target.value }))
+                        }
+                      />
+                    </label>
+                    <label className="field">
                       <span>Koniec sekcji {index + 1} (cykle)</span>
                       <input
                         type="text"
@@ -543,7 +586,7 @@ export function TrackEditor({
                           <label key={block.id} className="block-option">
                             <input
                               type="checkbox"
-                              checked={section.blocks.includes(block.id)}
+                              checked={section.blocks.some((entry) => entry.id === block.id)}
                               onChange={() => onChange(toggleSectionBlock(draft, index, block.id))}
                             />
                             <span>{block.name}</span>
@@ -552,20 +595,20 @@ export function TrackEditor({
                         ))}
                       </div>
                     )}
-                    {section.blocks.some((id) => !blockIds.has(id)) && (
+                    {section.blocks.some((block) => !blockIds.has(block.id)) && (
                       <div className="missing-blocks">
                         {section.blocks
-                          .filter((id) => !blockIds.has(id))
-                          .map((id) => (
-                            <span key={id} className="missing-block">
-                              Brak: <code>{id}</code>
+                          .filter((block) => !blockIds.has(block.id))
+                          .map((block) => (
+                            <span key={block.id} className="missing-block">
+                              Brak: <code>{block.id}</code>
                               <button
                                 type="button"
-                                aria-label={`Usuń brakujący blok ${id}`}
+                                aria-label={`Usuń brakujący blok ${block.id}`}
                                 onClick={() =>
                                   onChange(
                                     updateSection(draft, index, {
-                                      blocks: section.blocks.filter((blockId) => blockId !== id),
+                                      blocks: section.blocks.filter((entry) => entry.id !== block.id),
                                     }),
                                   )
                                 }
@@ -577,6 +620,51 @@ export function TrackEditor({
                       </div>
                     )}
                   </div>
+
+                  <OverridesEditor
+                    label={`Overrides klipu ${index + 1}`}
+                    value={section.overrides}
+                    onChange={(overrides) => onChange(updateSection(draft, index, { overrides }))}
+                  />
+
+                  {section.blocks.length > 0 && (
+                    <div className="block-overrides">
+                      <span className="field-hint">Offsety i overrides bloków w tym klipie:</span>
+                      {section.blocks.map((block) => {
+                        const blockName = blocks.find((item) => item.id === block.id)?.name ?? block.id;
+                        return (
+                          <div key={block.id} className="block-override-row">
+                            <div className="block-override-head">
+                              <strong>{blockName}</strong>
+                              <code>{block.id}</code>
+                            </div>
+                            <label className="field">
+                              <span>Offset bloku {block.id} (cykle)</span>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                value={block.offsetText}
+                                onChange={(event) =>
+                                  onChange(
+                                    updateSectionBlock(draft, index, block.id, {
+                                      offsetText: event.target.value,
+                                    }),
+                                  )
+                                }
+                              />
+                            </label>
+                            <OverridesEditor
+                              label={`Overrides bloku ${block.id}`}
+                              value={block.overrides}
+                              onChange={(overrides) =>
+                                onChange(updateSectionBlock(draft, index, block.id, { overrides }))
+                              }
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </section>
               );
             })}

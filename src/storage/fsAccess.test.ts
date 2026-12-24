@@ -176,7 +176,7 @@ describe('FsWorkspace', () => {
     const workspace = new FsWorkspace(asHandle(root));
     const track = {
       ...createTrackTemplate('set', 'Set'),
-      sections: [{ name: 'Intro', start: 0, length: 4, blocks: ['beat'], extra: {} }],
+      sections: [{ name: 'Intro', start: 0, length: 4, offset: 0, overrides: {}, blocks: [{ id: 'beat', offset: 0, overrides: {}, extra: {} }], extra: {} }],
     };
 
     await workspace.writeTrack(track);
