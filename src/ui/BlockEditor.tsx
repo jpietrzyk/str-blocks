@@ -1,8 +1,11 @@
 import { isValidTempo } from '../domain/tempo';
 import { CodeEditor } from './CodeEditor';
 import {
+  applyBlockIdFromName,
   parseCpmInput,
   resetBpmOverride,
+  updateBlockId,
+  updateBlockName,
   updateBpmText,
   updateCpmText,
   type BlockDraft,
@@ -100,18 +103,28 @@ export function BlockEditor({
           <input
             type="text"
             value={block.name}
-            onChange={(event) => updateBlock({ name: event.target.value })}
+            onChange={(event) => onChange(updateBlockName(draft, event.target.value))}
           />
         </label>
-        <label className="field">
-          <span>Id (nazwa pliku)</span>
+        <div className="field">
+          <div className="field-head">
+            <label htmlFor="block-id">Id (nazwa pliku)</label>
+            <button
+              type="button"
+              className="field-reset"
+              onClick={() => onChange(applyBlockIdFromName(draft))}
+            >
+              Utwórz ID na podstawie nazwy
+            </button>
+          </div>
           <input
+            id="block-id"
             type="text"
             className="mono"
             value={block.id}
-            onChange={(event) => updateBlock({ id: event.target.value })}
+            onChange={(event) => onChange(updateBlockId(draft, event.target.value))}
           />
-        </label>
+        </div>
         <label className="field">
           <span>Rola</span>
           <input

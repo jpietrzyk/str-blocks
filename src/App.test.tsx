@@ -129,6 +129,27 @@ describe('App', () => {
     expect(await screen.findByText(/Gra:/)).toBeInTheDocument();
   });
 
+  it('proponuje id bloku z nazwy i nadpisuje je przyciskiem', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });
+    await openWith(workspace, user);
+
+    await user.click(await screen.findByRole('button', { name: '+ Nowy blok' }));
+    const nameInput = await screen.findByLabelText('Nazwa');
+    const idInput = screen.getByLabelText('Id (nazwa pliku)');
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Slow Dream Piano');
+    expect(idInput).toHaveValue('slow-dream-piano');
+
+    await user.clear(idInput);
+    await user.type(idInput, 'moje-id');
+    await user.type(nameInput, ' Remix');
+    expect(idInput).toHaveValue('moje-id');
+
+    await user.click(screen.getByRole('button', { name: 'Utwórz ID na podstawie nazwy' }));
+    expect(idInput).toHaveValue('slow-dream-piano-remix');
+  });
+
   it('używa CPM jako tempa odtwarzania i pozwala nadpisać BPM z konwersji', async () => {
     const user = userEvent.setup();
     const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });

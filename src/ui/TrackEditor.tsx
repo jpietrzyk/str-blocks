@@ -6,6 +6,7 @@ import { Timeline } from './Timeline';
 import type { TrackDraft, TrackSectionDraft } from './trackDraft';
 import {
   addSectionDraft,
+  applyTrackIdFromName,
   buildTrackFromDraft,
   draftTimelineLength,
   duplicateSection,
@@ -15,6 +16,8 @@ import {
   sectionStart,
   toggleSectionBlock,
   updateSection,
+  updateTrackId,
+  updateTrackName,
 } from './trackDraft';
 
 function parseStartCycleText(text: string): number | undefined {
@@ -306,18 +309,28 @@ export function TrackEditor({
           <input
             type="text"
             value={draft.name}
-            onChange={(event) => onChange({ ...draft, name: event.target.value })}
+            onChange={(event) => onChange(updateTrackName(draft, event.target.value))}
           />
         </label>
-        <label className="field">
-          <span>Id (nazwa pliku)</span>
+        <div className="field">
+          <div className="field-head">
+            <label htmlFor="track-id">Id (nazwa pliku)</label>
+            <button
+              type="button"
+              className="field-reset"
+              onClick={() => onChange(applyTrackIdFromName(draft))}
+            >
+              Utwórz ID na podstawie nazwy
+            </button>
+          </div>
           <input
+            id="track-id"
             type="text"
             className="mono"
             value={draft.id}
-            onChange={(event) => onChange({ ...draft, id: event.target.value })}
+            onChange={(event) => onChange(updateTrackId(draft, event.target.value))}
           />
-        </label>
+        </div>
         <div className="field">
           <label htmlFor="track-cpm">CPM</label>
           <input

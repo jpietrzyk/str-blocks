@@ -36,7 +36,7 @@ const DIACRITICS: Record<string, string> = {
   ß: 'ss',
 };
 
-export function slugify(value: string): string {
+export function slugify(value: string, fallback = 'block'): string {
   const ascii = value
     .trim()
     .toLowerCase()
@@ -44,7 +44,7 @@ export function slugify(value: string): string {
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '');
   const slug = ascii.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-  return slug || 'block';
+  return slug || fallback;
 }
 
 export function uniqueBlockId(base: string, existingIds: Iterable<string>): string {

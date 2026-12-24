@@ -1,5 +1,8 @@
+import { slugify } from '../domain/block';
 import type { Track } from '../domain/track';
 import { parseTempoInput } from './draft';
+
+export const DEFAULT_TRACK_ID = 'nowy-track';
 
 export interface TrackSectionDraft {
   name: string;
@@ -16,6 +19,27 @@ export interface TrackDraft {
   sections: TrackSectionDraft[];
   extra: Record<string, unknown>;
   originalId: string | null;
+  idAuto?: boolean;
+}
+
+export function suggestTrackId(name: string): string {
+  return slugify(name, DEFAULT_TRACK_ID);
+}
+
+export function updateTrackName(draft: TrackDraft, name: string): TrackDraft {
+  return {
+    ...draft,
+    name,
+    id: draft.idAuto ? suggestTrackId(name) : draft.id,
+  };
+}
+
+export function updateTrackId(draft: TrackDraft, id: string): TrackDraft {
+  return { ...draft, idAuto: false, id };
+}
+
+export function applyTrackIdFromName(draft: TrackDraft): TrackDraft {
+  return { ...draft, idAuto: true, id: suggestTrackId(draft.name) };
 }
 
 export function draftFromTrack(track: Track, originalId: string | null = track.id): TrackDraft {
@@ -32,6 +56,7 @@ export function draftFromTrack(track: Track, originalId: string | null = track.i
     })),
     extra: { ...track.extra },
     originalId,
+    idAuto: originalId === null,
   };
 }
 
