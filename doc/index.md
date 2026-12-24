@@ -16,3 +16,4 @@ Pomysły i rozkminy
 - `doc/plans/04-playhead-seek-active-clip.md` - pozycja odtwarzania, seek/start od dowolnego cyklu i podświetlanie aktywnego klipu
 - `doc/plans/05-continuous-scrub.md` - ciągłe scrubowanie playheadem i odsłuch „scratch” podczas przeciągania
 - `doc/plans/06-retrigger-long-events.md` - retrigger długich zdarzeń i ogonów od środka oraz pełne odtwarzanie wycinka od dowolnego sample wewnątrz zdarzenia
+- `doc/plans/07-orbit-effect-tail-history.md` - rekonstrukcja historii ogonów delay/reverb orbity po całkowitym wygaśnięciu źródła
