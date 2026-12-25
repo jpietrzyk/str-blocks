@@ -413,14 +413,14 @@ code,
 .editor-title {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
+  flex: 1 1 420px;
 }
 
-.editor-title h2 {
-  margin: 0;
-  font-size: 18px;
-  overflow-wrap: anywhere;
+.editor-title .identity-name input {
+  font-size: 16px;
+  font-weight: 600;
 }
 
 .editor-badges {
@@ -484,12 +484,78 @@ code,
   gap: 10px 12px;
 }
 
+.identity-row {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.identity-name {
+  flex: 1 1 140px;
+  max-width: 220px;
+}
+
+.identity-id {
+  flex: 1 1 150px;
+  max-width: 240px;
+}
+
+.identity-cpm,
+.identity-bpm {
+  flex: 0 0 auto;
+  gap: 4px;
+}
+
+.identity-cpm input {
+  flex: 0 0 auto;
+  width: 62px;
+}
+
+.identity-bpm input {
+  flex: 0 0 auto;
+  width: 62px;
+}
+
+.identity-bpm .field-reset {
+  padding: 1px 5px;
+  line-height: 1.2;
+}
+
+.details-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
 .field {
   display: flex;
   flex-direction: column;
   gap: 4px;
   font-size: 12px;
   color: var(--muted);
+}
+
+.field-inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.field-inline > span,
+.field-inline > label {
+  flex: none;
+  white-space: nowrap;
+}
+
+.field-inline input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  padding: 5px 8px;
 }
 
 .field-head {
@@ -1045,6 +1111,21 @@ code,
   }
 
   .metadata-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .identity-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .identity-name,
+  .identity-id {
+    flex: 1 1 auto;
+    max-width: none;
+  }
+
+  .details-row {
     grid-template-columns: 1fr;
   }
 

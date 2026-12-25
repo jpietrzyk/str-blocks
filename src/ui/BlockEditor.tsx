@@ -58,7 +58,71 @@ export function BlockEditor({
         }}
       >
         <div className="editor-title">
-          <h2>{block.name.trim() || block.id.trim() || 'Nowy blok'}</h2>
+          <div className="identity-row">
+            <div className="field field-inline identity-name">
+              <input
+                type="text"
+                aria-label="Nazwa"
+                value={block.name}
+                onChange={(event) => onChange(updateBlockName(draft, event.target.value))}
+              />
+            </div>
+            <div className="field field-inline identity-id">
+              <input
+                id="block-id"
+                type="text"
+                className="mono"
+                aria-label="Id (nazwa pliku)"
+                value={block.id}
+                onChange={(event) => onChange(updateBlockId(draft, event.target.value))}
+              />
+              <button
+                type="button"
+                className="field-reset"
+                title="Utwórz ID na podstawie nazwy"
+                aria-label="Utwórz ID na podstawie nazwy"
+                onClick={() => onChange(applyBlockIdFromName(draft))}
+              >
+                Utwórz ID
+              </button>
+            </div>
+            <div className="field field-inline identity-cpm">
+              <label htmlFor="block-cpm">CPM</label>
+              <input
+                id="block-cpm"
+                type="text"
+                inputMode="decimal"
+                placeholder="np. 32"
+                title="Cyki na minutę — źródło prawdy tempa (cps = cpm / 60)."
+                value={draft.cpmText}
+                onChange={(event) => onChange(updateCpmText(draft, event.target.value))}
+              />
+            </div>
+            <div className="field field-inline identity-bpm">
+              <label htmlFor="block-bpm">BPM</label>
+              <input
+                id="block-bpm"
+                type="text"
+                inputMode="decimal"
+                placeholder="np. 128"
+                title="Opis tempa. Możesz nadpisać wartość wyliczoną z CPM."
+                value={draft.bpmText}
+                onChange={(event) => onChange(updateBpmText(draft, event.target.value))}
+              />
+              {draft.bpmOverridden && (
+                <button
+                  type="button"
+                  className="field-reset"
+                  title="Przywróć z CPM"
+                  aria-label="Przywróć z CPM"
+                  onClick={() => onChange(resetBpmOverride(draft))}
+                  disabled={!isValidTempo(cpmValue)}
+                >
+                  ↺
+                </button>
+              )}
+            </div>
+          </div>
           <div className="editor-badges">
             {dirty ? (
               <span className="badge dirty">Niezapisane zmiany</span>
@@ -98,89 +162,27 @@ export function BlockEditor({
       )}
 
       <div className="metadata-grid">
-        <label className="field">
-          <span>Nazwa</span>
-          <input
-            type="text"
-            value={block.name}
-            onChange={(event) => onChange(updateBlockName(draft, event.target.value))}
-          />
-        </label>
-        <div className="field">
-          <div className="field-head">
-            <label htmlFor="block-id">Id (nazwa pliku)</label>
-            <button
-              type="button"
-              className="field-reset"
-              onClick={() => onChange(applyBlockIdFromName(draft))}
-            >
-              Utwórz ID na podstawie nazwy
-            </button>
-          </div>
-          <input
-            id="block-id"
-            type="text"
-            className="mono"
-            value={block.id}
-            onChange={(event) => onChange(updateBlockId(draft, event.target.value))}
-          />
+        <div className="details-row">
+          <label className="field field-inline details-role">
+            <span>Rola</span>
+            <input
+              type="text"
+              placeholder="np. bass, drums"
+              value={block.role ?? ''}
+              onChange={(event) => updateBlock({ role: event.target.value || undefined })}
+            />
+          </label>
+          <label className="field field-inline">
+            <span>Tagi</span>
+            <input
+              type="text"
+              aria-label="Tagi (oddzielone przecinkami)"
+              placeholder="np. acid, loop"
+              value={draft.tagsText}
+              onChange={(event) => onChange({ ...draft, tagsText: event.target.value })}
+            />
+          </label>
         </div>
-        <label className="field">
-          <span>Rola</span>
-          <input
-            type="text"
-            placeholder="np. bass, drums"
-            value={block.role ?? ''}
-            onChange={(event) => updateBlock({ role: event.target.value || undefined })}
-          />
-        </label>
-        <div className="field">
-          <label htmlFor="block-cpm">CPM</label>
-          <input
-            id="block-cpm"
-            type="text"
-            inputMode="decimal"
-            placeholder="np. 32"
-            value={draft.cpmText}
-            onChange={(event) => onChange(updateCpmText(draft, event.target.value))}
-          />
-          <span className="field-hint">Cyki na minutę — źródło prawdy tempa (cps = cpm / 60).</span>
-        </div>
-        <div className="field">
-          <div className="field-head">
-            <label htmlFor="block-bpm">BPM</label>
-            {draft.bpmOverridden ? (
-              <button
-                type="button"
-                className="field-reset"
-                onClick={() => onChange(resetBpmOverride(draft))}
-                disabled={!isValidTempo(cpmValue)}
-              >
-                Przywróć z CPM
-              </button>
-            ) : (
-              <span className="field-hint">z CPM</span>
-            )}
-          </div>
-          <input
-            id="block-bpm"
-            type="text"
-            inputMode="decimal"
-            placeholder="np. 128"
-            value={draft.bpmText}
-            onChange={(event) => onChange(updateBpmText(draft, event.target.value))}
-          />
-          <span className="field-hint">Opis tempa. Możesz nadpisać wartość wyliczoną z CPM.</span>
-        </div>
-        <label className="field field-wide">
-          <span>Tagi (oddzielone przecinkami)</span>
-          <input
-            type="text"
-            placeholder="np. acid, loop"
-            value={draft.tagsText}
-            onChange={(event) => onChange({ ...draft, tagsText: event.target.value })}
-          />
-        </label>
         <label className="field field-wide">
           <span>Notatki</span>
           <textarea
