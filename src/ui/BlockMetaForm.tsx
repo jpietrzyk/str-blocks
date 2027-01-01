@@ -1,5 +1,4 @@
 import { isValidTempo } from '../domain/tempo';
-import { CodeEditor } from './CodeEditor';
 import {
   applyBlockIdFromName,
   parseCpmInput,
@@ -11,7 +10,7 @@ import {
   type BlockDraft,
 } from './draft';
 
-interface BlockEditorProps {
+interface BlockMetaFormProps {
   draft: BlockDraft;
   dirty: boolean;
   isNew: boolean;
@@ -27,7 +26,7 @@ interface BlockEditorProps {
   onStop: () => void;
 }
 
-export function BlockEditor({
+export function BlockMetaForm({
   draft,
   dirty,
   isNew,
@@ -41,7 +40,7 @@ export function BlockEditor({
   onDiscard,
   onPlay,
   onStop,
-}: BlockEditorProps) {
+}: BlockMetaFormProps) {
   const block = draft.block;
   const cpmValue = parseCpmInput(draft.cpmText);
   const updateBlock = (patch: Partial<BlockDraft['block']>) => {
@@ -49,7 +48,7 @@ export function BlockEditor({
   };
 
   return (
-    <section className="editor" aria-label="Edytor bloku">
+    <div className="block-form">
       <form
         className="editor-toolbar"
         onSubmit={(event) => {
@@ -123,7 +122,7 @@ export function BlockEditor({
               )}
             </div>
           </div>
-          <div className="editor-badges">
+          <div className="editor-badges" role="status" aria-live="polite">
             {dirty ? (
               <span className="badge dirty">Niezapisane zmiany</span>
             ) : (
@@ -192,20 +191,6 @@ export function BlockEditor({
           />
         </label>
       </div>
-
-      <div className="code-section">
-        <div className="code-header">
-          <span>Kod Strudel</span>
-          <span className="hint">
-            Wyrażenie zwracające pattern — bez <code>.play()</code> i <code>setcps()</code>.
-          </span>
-        </div>
-        <CodeEditor
-          value={block.code}
-          onChange={(code) => updateBlock({ code })}
-          ariaLabel="Kod bloku Strudel"
-        />
-      </div>
-    </section>
+    </div>
   );
 }
