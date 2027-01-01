@@ -136,7 +136,10 @@ describe('App', () => {
     await openWith(workspace, user);
 
     const list = screen.getByRole('list');
-    expect(await within(list).findByText('Bas')).toBeInTheDocument();
+    const blockName = await within(list).findByText('Bas');
+    expect(blockName).toBeInTheDocument();
+    expect(screen.queryByLabelText('Nazwa')).not.toBeInTheDocument();
+    await user.click(blockName);
     expect(await screen.findByLabelText('Nazwa')).toHaveValue('Bas');
     expect(screen.getByLabelText('Id (nazwa pliku)')).toHaveValue('bas');
   });
@@ -216,6 +219,7 @@ describe('App', () => {
     const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });
     await openWith(workspace, user);
 
+    await user.click(await within(screen.getByRole('list')).findByText('Bas'));
     await user.type(await screen.findByLabelText('CPM'), '32');
     const bpmInput = screen.getByLabelText('BPM');
     expect(bpmInput).toHaveValue('128');
@@ -240,6 +244,7 @@ describe('App', () => {
     const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });
     await openWith(workspace, user);
 
+    await user.click(await within(screen.getByRole('list')).findByText('Bas'));
     const nameInput = await screen.findByLabelText('Nazwa');
     await user.clear(nameInput);
     await user.click(screen.getByRole('button', { name: 'Zapisz' }));
@@ -275,6 +280,128 @@ describe('App', () => {
 
     await waitFor(() => expect(workspace.getFileNames()).toEqual(['bas.strudel.md']));
     expect(window.confirm).toHaveBeenCalled();
+  });
+
+  it('gra blok z karty bez otwierania edytora', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });
+    await openWith(workspace, user);
+
+    await user.click(await screen.findByRole('button', { name: 'Zagraj Bas' }));
+
+    await waitFor(() => expect(engineMocks.play).toHaveBeenCalledWith('note("c3")', { cpm: undefined }));
+    expect(screen.queryByLabelText('Nazwa')).not.toBeInTheDocument();
+  });
+
+  it('zwija kartę bez utraty szkicu i pilnuje niezapisanych zmian przy przełączaniu', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'lead.strudel.md': makeSource('lead', 'Lead'),
+    });
+    await openWith(workspace, user);
+
+    await user.click(await within(screen.getByRole('list')).findByText('Bas'));
+    const nameInput = await screen.findByLabelText('Nazwa');
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Bas X');
+
+    await user.click(screen.getByRole('button', { name: 'Zwiń wszystko' }));
+    expect(screen.queryByLabelText('Nazwa')).not.toBeInTheDocument();
+    expect(await within(screen.getByRole('list')).findByText('Bas X')).toBeInTheDocument();
+    expect(screen.getByText('Niezapisane zmiany')).toBeInTheDocument();
+
+    await user.click(within(screen.getByRole('list')).getByText('Bas X'));
+    expect(await screen.findByLabelText('Nazwa')).toHaveValue('Bas X');
+
+    vi.mocked(window.confirm).mockReturnValueOnce(false);
+    await user.click(within(screen.getByRole('list')).getByText('Lead'));
+    expect(screen.getByLabelText('Nazwa')).toHaveValue('Bas X');
+
+    await user.click(within(screen.getByRole('list')).getByText('Lead'));
+    expect(window.confirm).toHaveBeenCalled();
+    expect(await screen.findByLabelText('Nazwa')).toHaveValue('Lead');
+  });
+
+  it('pokazuje ukryty brudny szkic przy filtrze i pozwala go pokazać', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', {
+      'bas.strudel.md': makeSource('bas', 'Bas'),
+      'lead.strudel.md': makeSource('lead', 'Lead'),
+    });
+    await openWith(workspace, user);
+
+    await user.click(await within(screen.getByRole('list')).findByText('Bas'));
+    const nameInput = await screen.findByLabelText('Nazwa');
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Bas X');
+
+    await user.type(screen.getByLabelText('Szukaj bloków'), 'lead');
+    expect(within(screen.getByRole('list')).queryByText('Bas X')).not.toBeInTheDocument();
+    expect(await screen.findByText(/ukryty przez filtr/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Pokaż' }));
+    expect(screen.getByLabelText('Szukaj bloków')).toHaveValue('');
+    expect(await within(screen.getByRole('list')).findByText('Bas X')).toBeInTheDocument();
+    expect(await screen.findByLabelText('Nazwa')).toHaveValue('Bas X');
+  });
+
+  it('pokazuje kod jako podgląd i otwiera edytor tylko w modalu', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });
+    await openWith(workspace, user);
+
+    await user.click(await within(screen.getByRole('list')).findByText('Bas'));
+    expect(screen.getByRole('button', { name: 'Edytuj kod bloku Bas' })).toBeInTheDocument();
+    expect(document.querySelector('.code-editor')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Edytuj kod bloku Bas' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Edycja kodu: Bas' });
+    expect(dialog).toBeInTheDocument();
+    expect(document.querySelector('.code-editor')).not.toBeNull();
+    expect(within(dialog).getByRole('button', { name: 'Zastosuj' })).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Anuluj' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Edytuj kod bloku Bas' }));
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('pokazuje błąd walidacji w modalu i nie zamyka go', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });
+    await openWith(workspace, user);
+
+    await user.click(await within(screen.getByRole('list')).findByText('Bas'));
+    const nameInput = await screen.findByLabelText('Nazwa');
+    await user.clear(nameInput);
+    await user.click(screen.getByRole('button', { name: /Edytuj kod bloku/i }));
+    const dialog = await screen.findByRole('dialog', { name: 'Edycja kodu: bas' });
+
+    await user.click(within(dialog).getByRole('button', { name: 'Zapisz blok' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Nazwa nie może być pusta.');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(workspace.getFile('bas')).toContain('name: Bas');
+  });
+
+  it('zapisuje blok z modalu kodu i zamyka modal', async () => {
+    const user = userEvent.setup();
+    const workspace = new MemoryWorkspace('repo', { 'bas.strudel.md': makeSource('bas', 'Bas') });
+    await openWith(workspace, user);
+
+    await user.click(await within(screen.getByRole('list')).findByText('Bas'));
+    await user.click(screen.getByRole('button', { name: 'Edytuj kod bloku Bas' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Edycja kodu: Bas' });
+    await user.click(within(dialog).getByRole('button', { name: 'Zastosuj' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Edytuj kod bloku Bas' }));
+    const secondDialog = await screen.findByRole('dialog', { name: 'Edycja kodu: Bas' });
+    await user.click(within(secondDialog).getByRole('button', { name: 'Zapisz blok' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(await screen.findByText('Zapisano')).toBeInTheDocument();
   });
 
   it('pokazuje komunikat przy braku wsparcia przeglądarki', async () => {

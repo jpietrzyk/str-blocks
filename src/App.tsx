@@ -29,8 +29,9 @@ import {
   type FsWorkspace,
 } from './storage/fsAccess';
 import type { TrackListing, Workspace, WorkspaceListing } from './storage/workspace';
-import { BlockEditor } from './ui/BlockEditor';
-import { BlockList } from './ui/BlockList';
+import { BlockLibrary } from './ui/BlockLibrary';
+import { BlockSidebar } from './ui/BlockSidebar';
+import { CodeEditorModal } from './ui/CodeEditorModal';
 import { Landing } from './ui/Landing';
 import { PlayerBar } from './ui/PlayerBar';
 import { TrackEditor } from './ui/TrackEditor';
@@ -61,6 +62,7 @@ import type { PlayingState, PlaySource, ScrubUiState } from './ui/types';
 import { errorMessage, isAbortError } from './utils/errors';
 
 const audioEngine = new AudioEngine();
+const NEW_BLOCK_KEY = '__new__';
 
 type WorkspaceMode = 'blocks' | 'tracks';
 
@@ -158,6 +160,8 @@ export default function App() {
   const [trackQuery, setTrackQuery] = useState('');
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState>({ draft: null, baseline: null });
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [codeModal, setCodeModal] = useState<{ initialCode: string } | null>(null);
   const [trackEditor, setTrackEditor] = useState<TrackEditorState>(() =>
     createTrackEditorState(null, null),
   );
@@ -294,6 +298,8 @@ export default function App() {
     setTrackListing(null);
     setMode('blocks');
     setEditor({ draft: null, baseline: null });
+    setExpandedId(null);
+    setCodeModal(null);
     setTrackEditor(createTrackEditorState(null, null));
     setSaveError(null);
     setTrackSaveError(null);
@@ -309,11 +315,6 @@ export default function App() {
       ]);
       setListing(nextListing);
       setTrackListing(nextTrackListing);
-      const first = sortBlocks(nextListing.blocks)[0];
-      if (first) {
-        const nextDraft = draftFromBlock(first);
-        setEditor({ draft: nextDraft, baseline: draftSignature(nextDraft) });
-      }
       const firstTrack = sortTracks(nextTrackListing.tracks)[0];
       if (firstTrack) {
         const nextTrackDraft = draftFromTrack(firstTrack);
@@ -347,20 +348,37 @@ export default function App() {
   }, []);
 
   function reconcileDraft(nextBlocks: Block[]) {
-    setEditor((current) => {
-      if (isDraftDirty(current)) {
-        return current;
+    if (isDraftDirty(editor)) {
+      return;
+    }
+    if (expandedId === NEW_BLOCK_KEY) {
+      return;
+    }
+    if (expandedId !== null) {
+      const found = nextBlocks.find((block) => block.id === expandedId);
+      if (found) {
+        const nextDraft = draftFromBlock(found);
+        setEditor({ draft: nextDraft, baseline: draftSignature(nextDraft) });
+      } else {
+        setEditor({ draft: null, baseline: null });
+        setExpandedId(null);
       }
-      const sorted = sortBlocks(nextBlocks);
-      const currentBlock = current.draft;
-      const found = currentBlock?.originalId ? sorted.find((block) => block.id === currentBlock.originalId) : undefined;
-      const nextBlock = found ?? sorted[0];
-      if (!nextBlock) {
-        return { draft: null, baseline: null };
+      return;
+    }
+    const currentId = editor.draft?.originalId;
+    if (!currentId) {
+      if (editor.draft !== null) {
+        setEditor({ draft: null, baseline: null });
       }
-      const nextDraft = draftFromBlock(nextBlock);
-      return { draft: nextDraft, baseline: draftSignature(nextDraft) };
-    });
+      return;
+    }
+    const found = nextBlocks.find((block) => block.id === currentId);
+    if (found) {
+      const nextDraft = draftFromBlock(found);
+      setEditor({ draft: nextDraft, baseline: draftSignature(nextDraft) });
+    } else {
+      setEditor({ draft: null, baseline: null });
+    }
   }
 
   function reconcileTrackDraft(nextTracks: Track[]) {
@@ -470,14 +488,31 @@ export default function App() {
     }
   }
 
-  function handleSelect(block: Block) {
-    if (block.id === editor.draft?.originalId) {
+  function handleToggleBlock(block: Block) {
+    if (expandedId === block.id) {
+      setExpandedId(null);
       return;
     }
-    if (dirty && !window.confirm('Masz niezapisane zmiany. Porzucić je?')) {
+    const currentBelongsToBlock = editor.draft?.originalId === block.id;
+    if (isDraftDirty(editor) && !currentBelongsToBlock) {
+      if (!window.confirm('Masz niezapisane zmiany. Porzucić je?')) {
+        return;
+      }
+    }
+    if (currentBelongsToBlock && editor.draft) {
+      setExpandedId(block.id);
+      setSaveError(null);
       return;
     }
     selectBlockInternal(block);
+    setExpandedId(block.id);
+  }
+
+  function handleToggleNew() {
+    if (editor.draft?.originalId !== null || editor.draft === null) {
+      return;
+    }
+    setExpandedId((current) => (current === NEW_BLOCK_KEY ? null : NEW_BLOCK_KEY));
   }
 
   function handleNewBlock() {
@@ -488,6 +523,8 @@ export default function App() {
     const id = uniqueBlockId('nowy-blok', existingIds);
     const block = createBlockTemplate(id, 'Nowy blok');
     setEditor({ draft: draftFromBlock(block, null), baseline: null });
+    setExpandedId(NEW_BLOCK_KEY);
+    setCodeModal(null);
     setSaveError(null);
   }
 
@@ -496,31 +533,34 @@ export default function App() {
     setSaveError(null);
   }
 
-  async function handleSave() {
-    if (!workspace || !draft || !dirty || saving) {
-      return;
+  async function persistDraft(candidate: BlockDraft): Promise<boolean> {
+    if (!workspace || saving) {
+      return false;
     }
-    const block = buildDraftBlock(draft);
+    const block = buildDraftBlock(candidate);
     const errors = validateBlockForSave(block);
     if (errors.length) {
       setSaveError(errors.join(' '));
-      return;
+      return false;
     }
     setSaving(true);
     setSaveError(null);
     try {
-      await workspace.writeBlock(block, draft.originalId ?? undefined);
+      await workspace.writeBlock(block, candidate.originalId ?? undefined);
     } catch (error) {
       setSaveError(errorMessage(error));
       setSaving(false);
-      return;
+      return false;
     }
-    const savedDraft: BlockDraft = { ...draft, block, originalId: block.id };
+    const savedDraft: BlockDraft = { ...candidate, block, originalId: block.id };
     setEditor({ draft: savedDraft, baseline: draftSignature(savedDraft) });
+    setExpandedId((current) =>
+      current === NEW_BLOCK_KEY || current === candidate.originalId ? block.id : current,
+    );
     setPlaying((current) =>
       current &&
       current.kind === 'block' &&
-      (current.id === draft.originalId || current.id === block.id)
+      (current.id === candidate.originalId || current.id === block.id)
         ? { ...current, id: block.id, name: block.name }
         : current,
     );
@@ -531,6 +571,43 @@ export default function App() {
       setWorkspaceError(errorMessage(error));
     } finally {
       setSaving(false);
+    }
+    return true;
+  }
+
+  async function handleSave() {
+    if (!workspace || !draft || !dirty || saving) {
+      return;
+    }
+    await persistDraft(draft);
+  }
+
+  function handleOpenCode() {
+    if (!draft) {
+      return;
+    }
+    setSaveError(null);
+    setCodeModal({ initialCode: draft.block.code });
+  }
+
+  function handleApplyCode(code: string) {
+    if (!draft) {
+      return;
+    }
+    handleDraftChange({ ...draft, block: { ...draft.block, code } });
+    setCodeModal(null);
+  }
+
+  async function handleSaveCode(code: string) {
+    if (!draft || saving) {
+      return;
+    }
+    const nextDraft: BlockDraft = { ...draft, block: { ...draft.block, code } };
+    setEditor((current) => ({ ...current, draft: nextDraft }));
+    setSaveError(null);
+    const saved = await persistDraft(nextDraft);
+    if (saved) {
+      setCodeModal(null);
     }
   }
 
@@ -566,8 +643,10 @@ export default function App() {
       if (nextBlock) {
         const nextDraft = draftFromBlock(nextBlock);
         setEditor({ draft: nextDraft, baseline: draftSignature(nextDraft) });
+        setExpandedId(nextBlock.id);
       } else {
         setEditor({ draft: null, baseline: null });
+        setExpandedId(null);
       }
     } catch (error) {
       setWorkspaceError(errorMessage(error));
@@ -581,12 +660,19 @@ export default function App() {
       return;
     }
     const originalId = draft.originalId;
-    const fallback = originalId ? blocks.find((block) => block.id === originalId) : undefined;
-    const nextBlock = fallback ?? (originalId === null ? sortBlocks(blocks)[0] : undefined);
-    if (nextBlock) {
-      selectBlockInternal(nextBlock);
+    if (originalId === null) {
+      setEditor({ draft: null, baseline: null });
+      setExpandedId(null);
+      setSaveError(null);
+      return;
+    }
+    const fallback = blocks.find((block) => block.id === originalId);
+    if (fallback) {
+      selectBlockInternal(fallback);
+      setExpandedId(originalId);
     } else {
       setEditor({ draft: null, baseline: null });
+      setExpandedId(null);
       setSaveError(null);
     }
   }
@@ -1244,6 +1330,14 @@ export default function App() {
     );
   }
 
+  const hiddenDirty = Boolean(
+    draft &&
+      dirty &&
+      draft.originalId !== null &&
+      blocks.some((block) => block.id === draft.originalId) &&
+      !filteredBlocks.some((block) => block.id === draft.originalId),
+  );
+
   return (
     <div className="app">
       <header className="topbar">
@@ -1281,26 +1375,56 @@ export default function App() {
         </div>
       </header>
 
-      <div className="workspace">
-        {mode === 'blocks' ? (
-          <BlockList
-            blocks={filteredBlocks}
+      {mode === 'blocks' ? (
+        <div className="workspace workspace--blocks">
+          <BlockSidebar
             totalCount={blocks.length}
+            visibleCount={filteredBlocks.length}
             query={query}
             onQueryChange={setQuery}
             tags={tags}
             activeTag={effectiveActiveTag}
             onActiveTagChange={setActiveTag}
-            selectedId={draft?.originalId ?? null}
-            playing={playing}
-            busy={playBusy}
             issues={listing?.issues ?? []}
-            onSelect={handleSelect}
-            onPlay={handlePlayFromList}
-            onStop={handleStop}
+            canCollapse={expandedId !== null}
             onNew={handleNewBlock}
+            onCollapse={() => setExpandedId(null)}
           />
-        ) : (
+          <BlockLibrary
+            blocks={filteredBlocks}
+            totalCount={blocks.length}
+            loading={loadingListing}
+            hasListing={listing !== null}
+            workspaceError={workspaceError}
+            onRetry={() => void handleRefresh()}
+            expandedId={expandedId}
+            newBlockKey={NEW_BLOCK_KEY}
+            draft={draft}
+            dirty={dirty}
+            saving={saving}
+            busy={playBusy}
+            playing={playing}
+            saveError={saveError}
+            hiddenDirty={hiddenDirty}
+            onShowHidden={() => {
+              setQuery('');
+              setActiveTag(null);
+            }}
+            onCollapseHidden={() => setExpandedId(null)}
+            onToggleBlock={handleToggleBlock}
+            onToggleNew={handleToggleNew}
+            onPlayBlock={handlePlayFromList}
+            onPlayDraft={handlePlayFromEditor}
+            onStop={handleStop}
+            onOpenCode={handleOpenCode}
+            onChange={handleDraftChange}
+            onSave={() => void handleSave()}
+            onDiscard={handleDiscard}
+            onDelete={() => void handleDelete()}
+          />
+        </div>
+      ) : (
+        <div className="workspace">
           <TrackList
             tracks={filteredTracks}
             totalCount={tracks.length}
@@ -1315,93 +1439,65 @@ export default function App() {
             onStop={handleStop}
             onNew={handleNewTrack}
           />
-        )}
 
-        <main className="content">
-          {workspaceError && (
-            <div className="alert content-alert" role="alert">
-              {workspaceError}{' '}
-              <button type="button" onClick={() => void handleRefresh()}>
-                Spróbuj ponownie
-              </button>
-            </div>
-          )}
-          {mode === 'blocks' ? (
-            loadingListing && !listing ? (
-              <p className="muted content-placeholder">Wczytywanie bloków...</p>
-            ) : draft ? (
-              <BlockEditor
-                draft={draft}
-                dirty={dirty}
-                isNew={draft.originalId === null}
-                saving={saving}
+          <main className="content">
+            {workspaceError && (
+              <div className="alert content-alert" role="alert">
+                {workspaceError}{' '}
+                <button type="button" onClick={() => void handleRefresh()}>
+                  Spróbuj ponownie
+                </button>
+              </div>
+            )}
+            {loadingListing && !trackListing ? (
+              <p className="muted content-placeholder">Wczytywanie tracków...</p>
+            ) : trackDraft ? (
+              <TrackEditor
+                identity={trackEditor.identity}
+                draft={trackDraft}
+                blocks={blocks}
+                dirty={trackDirty}
+                isNew={trackDraft.originalId === null}
+                saving={trackSaving}
                 busy={playBusy}
-                playing={playing?.kind === 'block' && playing.source === 'editor'}
-                error={saveError}
-                onChange={handleDraftChange}
-                onSave={() => void handleSave()}
-                onDelete={() => void handleDelete()}
-                onDiscard={handleDiscard}
-                onPlay={handlePlayFromEditor}
+                playing={editorTrackPlaying}
+                playbackSessionId={editorTrackPlaying ? trackPlaybackSessionId : null}
+                getTrackPosition={getTrackPosition}
+                error={trackSaveError}
+                bufferState={bufferUi}
+                bufferRange={bufferRange}
+                bufferError={bufferError}
+                onBufferChange={handleBufferChange}
+                onChange={handleTrackDraftChange}
+                onSave={() => void handleSaveTrack()}
+                onDelete={() => void handleDeleteTrack()}
+                onDiscard={handleDiscardTrack}
+                onPlay={handlePlayTrackFromEditor}
+                onSeek={(cycle) => void handleSeekTrack(cycle)}
                 onStop={handleStop}
+                onScrubStart={handleScrubStart}
+                onScrubMove={handleScrubMove}
+                onScrubEnd={handleScrubEnd}
+                onScrubCancel={handleScrubCancel}
+                sampleRate={audioEngine.getSampleRate()}
+                exporting={exporting}
+                exportError={exportError}
+                exportResult={exportResult}
+                onExport={(request) => void handleExport(request)}
+                onCancelExport={handleCancelExport}
               />
             ) : (
               <div className="content-placeholder">
                 <p className="muted">
-                  {listing && listing.blocks.length === 0
-                    ? 'Ten folder nie ma jeszcze bloków. Stwórz pierwszy po lewej.'
-                    : 'Wybierz blok z listy albo stwórz nowy.'}
+                  {trackListing && trackListing.tracks.length === 0
+                    ? 'Ten folder nie ma jeszcze tracków. Stwórz pierwszy po lewej.'
+                    : 'Wybierz track z listy albo stwórz nowy.'}
                 </p>
               </div>
-            )
-          ) : loadingListing && !trackListing ? (
-            <p className="muted content-placeholder">Wczytywanie tracków...</p>
-          ) : trackDraft ? (
-            <TrackEditor
-              identity={trackEditor.identity}
-              draft={trackDraft}
-              blocks={blocks}
-              dirty={trackDirty}
-              isNew={trackDraft.originalId === null}
-              saving={trackSaving}
-              busy={playBusy}
-              playing={editorTrackPlaying}
-              playbackSessionId={editorTrackPlaying ? trackPlaybackSessionId : null}
-              getTrackPosition={getTrackPosition}
-              error={trackSaveError}
-              bufferState={bufferUi}
-              bufferRange={bufferRange}
-              bufferError={bufferError}
-              onBufferChange={handleBufferChange}
-              onChange={handleTrackDraftChange}
-              onSave={() => void handleSaveTrack()}
-              onDelete={() => void handleDeleteTrack()}
-              onDiscard={handleDiscardTrack}
-              onPlay={handlePlayTrackFromEditor}
-              onSeek={(cycle) => void handleSeekTrack(cycle)}
-              onStop={handleStop}
-              onScrubStart={handleScrubStart}
-              onScrubMove={handleScrubMove}
-              onScrubEnd={handleScrubEnd}
-              onScrubCancel={handleScrubCancel}
-              sampleRate={audioEngine.getSampleRate()}
-              exporting={exporting}
-              exportError={exportError}
-              exportResult={exportResult}
-              onExport={(request) => void handleExport(request)}
-              onCancelExport={handleCancelExport}
-            />
-          ) : (
-            <div className="content-placeholder">
-              <p className="muted">
-                {trackListing && trackListing.tracks.length === 0
-                  ? 'Ten folder nie ma jeszcze tracków. Stwórz pierwszy po lewej.'
-                  : 'Wybierz track z listy albo stwórz nowy.'}
-              </p>
-            </div>
-          )}
-        </main>
-      </div>
+            )}
+          </main>
+        </div>
+      )}
 
       <PlayerBar
         playing={playing}
@@ -1412,6 +1508,18 @@ export default function App() {
         getTrackPosition={getTrackPosition}
         onStop={handleStop}
       />
+
+      {codeModal && draft && (
+        <CodeEditorModal
+          blockName={draft.block.name || draft.block.id}
+          initialCode={codeModal.initialCode}
+          saving={saving}
+          error={saveError}
+          onApply={handleApplyCode}
+          onSave={(code) => void handleSaveCode(code)}
+          onClose={() => setCodeModal(null)}
+        />
+      )}
     </div>
   );
 }

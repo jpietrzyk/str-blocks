@@ -25,6 +25,8 @@ pnpm preview     # podgląd builda
 
 Po otwarciu aplikacji wybierz folder roboczy. Aplikacja czyta i zapisuje bloki w `blocks/<id>.strudel.md` (katalog `blocks/` tworzy przy pierwszym zapisie) oraz tracki w `tracks/<id>.track.yaml`. W topbarze przełączasz się między widokiem **Bloki** i **Tracki**.
 
+W widoku **Bloki** lista bloków zajmuje główne okno, a sidebar zawiera wyszukiwanie, filtry tagów, licznik i listę problemów z plikami. Bloki są zwiniętymi kartami z podsumowaniem i skrótem kodu — kliknięcie karty rozwija edytowalne detale (nazwę, `id`, CPM/BPM, rolę, tagi, notatki) oraz podgląd kodu. Kliknięcie podglądu lub **Edytuj kod** otwiera edytor CodeMirror w modalnym oknie: **Zastosuj** przenosi kod do szkicu karty (zapisz go potem przyciskiem **Zapisz**), **Zapisz blok** od razu zapisuje plik, a **Anuluj**/`Esc` odrzuca zmiany w modalu. Zwinięcie karty nie gubi niezapisanych zmian; przełączenie na inną kartę lub nowy blok pyta o ich porzucenie. Jeśli filtr ukryje edytowany blok, nad listą pojawia się pasek z akcjami **Pokaż** i **Zwiń**. Widok **Tracki** działa bez zmian.
+
 ## Format bloku
 
 ````markdown
